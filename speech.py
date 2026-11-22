@@ -81,12 +81,13 @@ async def op_voices(request_id):
               "message": f"voice list failed: {error}"})
         return
 
-    # The plugin only ever reads English text, so the English catalogue is the
-    # useful one; other locales are still returned for completeness.
+    # 期刊读英文、播客精读读中文：英文与中文两张目录都带上，
+    # 其它语言对这份插件没用，不返回以控制体积。
     result = []
     for voice in voices:
         locale = voice.get("Locale") or ""
-        if not locale.lower().startswith("en"):
+        lower = locale.lower()
+        if not (lower.startswith("en") or lower.startswith("zh")):
             continue
         tags = voice.get("VoiceTag") or {}
         result.append({

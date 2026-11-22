@@ -5,6 +5,7 @@
  *  - GET /jr/api/issues                        magazine index from the awesome-english-ebooks repo
  *  - GET /jr/api/issue?path=<issue dir>        one issue's chapter list (downloads + parses the epub)
  *  - GET /jr/api/chapter?path=<...>&index=N    one chapter's sanitized HTML
+ *  - GET /jr/api/audio?ep=NNN                  cogrev episode mp3 (Range-aware same-origin proxy)
  *  - GET /jr/api/explain?text=<...>&mode=...   AI explanation streamed as plain text over ctx.llm
  *  - GET /jr/api/voices                       Edge TTS voice catalogue (neural voices)
  *  - POST /jr/api/speech                      Edge TTS synthesis; streams mp3 + sentence timings
@@ -15,6 +16,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import zlib from 'node:zlib';
+import { Readable } from 'node:stream';
 
 // —— LLM 调用队列 ——
 //
@@ -45,6 +47,72 @@ function isRateLimitError(error) {
 		|| message.includes('too many requests')
 		|| message.includes('请求过于频繁')
 		|| message.includes('限流');
+}
+
+/**
+ * 上游渠道的瞬时断流。免费渠道的中转代理偶尔会在生成中途掐断 SSE：
+ * 流提前结束（没有 finish_reason 帧）、连接被重置等。
+ * 这类故障是瞬时的，换一次连接重试通常就成功，不该直接把半截译文甩给用户。
+ */
+function isTransientStreamError(error) {
+	if (!error) return false;
+	const message = String(error.message || '').toLowerCase();
+	return message.includes('stream ended without finish_reason')
+		|| message.includes('terminated')
+		|| message.includes('econnreset')
+		|| message.includes('socket hang up')
+		|| message.includes('other side closed')
+		|| message.includes('premature close')
+		|| message.includes('fetch failed');
+}
+
+/**
+ * 上游渠道的内容安全过滤（code 1301）。国内渠道对时政、领导人、间谍等
+ * 话题审核很严，外刊时政段落常被整段拒绝。这是渠道侧的硬拒绝：
+ * 同一渠道重试无效，只能换模型。
+ */
+function isContentFilterError(error) {
+	if (!error) return false;
+	const message = String(error.message || '');
+	return message.includes('"code":"1301"') || message.includes('\\"code\\":\\"1301\\"')
+		|| message.toLowerCase().includes('sensitive content');
+}
+
+function contentFilterNote(action) {
+	const hint = action === '翻译'
+		? '已自动改用谷歌翻译。'
+		: '可在 设置 → 模型 里换一个默认模型后重试。';
+	return `[${action}失败：这段内容被当前模型渠道的安全过滤拦截（代码 1301，渠道侧审查，重试无效）。${hint}]`;
+}
+
+// —— 谷歌翻译兜底 ——
+// Google 翻译的免费网页端点没有内容审查，正好兜住国内渠道 1301 拒译的时政段落。
+// gtx 接口返回句级对照（译文/原文交替），机器翻译质量对「看懂大意」足够，
+// 且完全免费无配额；Host 的 Node 网络栈直连可用（已实测）。
+const GOOGLE_TRANS_URL = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=zh-CN&dt=t&q=';
+const googleTransCache = new Map();
+const GOOGLE_TRANS_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** 谷歌翻译一段英文；返回拼接后的中文译文。失败抛错由调用方决定兜底行为。 */
+async function googleTranslate(text, signal) {
+	const hit = googleTransCache.get(text);
+	if (hit && Date.now() - hit.at < GOOGLE_TRANS_TTL_MS) return hit.value;
+	const res = await fetch(GOOGLE_TRANS_URL + encodeURIComponent(text), {
+		headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+		signal: signal || AbortSignal.timeout(20000)
+	});
+	if (!res.ok) throw new Error(`google translate HTTP ${res.status}`);
+	const data = await res.json();
+	// gtx 响应是 [[译文, 原文, …], …] 的数组；按顺序拼接所有译文段。
+	if (!Array.isArray(data) || !Array.isArray(data[0])) throw new Error('google translate: unexpected response');
+	const value = data[0]
+		.map((row) => (Array.isArray(row) && typeof row[0] === 'string' ? row[0] : ''))
+		.join('')
+		.trim();
+	if (!value) throw new Error('google translate: empty result');
+	googleTransCache.set(text, { at: Date.now(), value });
+	if (googleTransCache.size > 600) googleTransCache.delete(googleTransCache.keys().next().value);
+	return value;
 }
 
 /** 把任务放进队列；队列满了就按 FIFO 等前面的腾出位置。 */
@@ -103,7 +171,7 @@ async function streamLlm(llm, request_, onChunk, onReasoning, onRetry, shouldAbo
 					new Error(failure.message || 'llm request failed'),
 					{ code: failure.code, status: failure.status }
 				);
-				if (isRateLimitError(failureError)) {
+				if (isRateLimitError(failureError) || isTransientStreamError(failureError)) {
 					lastError = failureError;
 					if (attempt < LLM_RETRY_ATTEMPTS) {
 						onRetry?.(attempt + 1, LLM_RETRY_DELAYS_MS[attempt], failureError);
@@ -116,7 +184,7 @@ async function streamLlm(llm, request_, onChunk, onReasoning, onRetry, shouldAbo
 			return { text: acc, finish };
 		} catch (error) {
 			lastError = error;
-			if (!isRateLimitError(error) || attempt >= LLM_RETRY_ATTEMPTS) throw error;
+			if ((!isRateLimitError(error) && !isTransientStreamError(error)) || attempt >= LLM_RETRY_ATTEMPTS) throw error;
 			onRetry?.(attempt + 1, LLM_RETRY_DELAYS_MS[attempt], error);
 			await llmSleep(LLM_RETRY_DELAYS_MS[attempt]);
 		}
@@ -171,8 +239,27 @@ const MAGAZINES = [
 	{ key: '04_atlantic', title: 'The Atlantic', zh: '大西洋月刊', cadence: 'monthly', color: '#1d4ed8', source: 'hehonghui' },
 	{ key: '05_wired', title: 'WIRED', zh: '连线', cadence: 'monthly', color: '#b45309', source: 'hehonghui' },
 	{ key: '06_time', title: 'TIME', zh: '时代周刊', cadence: 'biweekly', color: '#c8102e', source: 'monkfishare-time' },
-	{ key: '07_scientific_american', title: 'Scientific American', zh: '科学美国人', cadence: 'monthly', color: '#0f7b6c', source: 'monkfishare-sa' }
+	{ key: '07_scientific_american', title: 'Scientific American', zh: '科学美国人', cadence: 'monthly', color: '#0f7b6c', source: 'monkfishare-sa' },
+	{ key: '08_cogrev', title: 'Cognitive Revolution', zh: '认知革命·播客精读', cadence: 'weekly', color: '#6d28d9', source: 'cogrev' }
 ];
+
+// —— Cognitive Revolution 中文精读（cogrev.qiaomu.ai）——
+//
+// 数据来自站长的 MIT 开源仓库 joeseesun/cogrev-cn：
+//   data/cogrev/episodes.json   全部期数的元数据（英文标题、日期、时长、mp3 直链、官方链接）
+//   data/cogrev/zh/NNN.html     每期一篇的中文精读 HTML 片段（h2/p/strong/ul/blockquote）
+// 音频 MP3 来自官方播客 RSS（Megaphone 托管），插件经 /jr/api/audio 同源代理播放。
+//
+// 期号编号 NNN 与节目序号一致（001 = 第 1 期）。episodes.json 按最新在前排列，
+// 按日期升序排回后 index+1 就是编号；sitemap.xml 里每期文件名（396-ai-…-18abde.html）
+// 提供更可靠的对照：用标题 slug 前缀匹配拿确切编号，并得到站内单集页链接。
+const COGREV_MAG_KEY = '08_cogrev';
+const COGREV_REPO = { owner: 'joeseesun', repo: 'cogrev-cn', branch: 'main', dataPath: 'data/cogrev' };
+const COGREV_SITE = 'https://cogrev.qiaomu.ai';
+const COGREV_TTL_MS = 30 * 60 * 1000;
+const COGREV_CH_TTL_MS = 60 * 60 * 1000;
+const cogrevCache = { at: 0, data: null, inflight: null };
+const cogrevChapterCache = new Map();
 
 // 仓库里期号目录名的形态：2026.11.07 / 2026-11-09 / 2026-11（只有年月）。
 const ISSUE_DIR_RE = /^(?:[A-Za-z0-9]+_)?(\d{4})[.\-](\d{2})(?:[.\-](\d{2}))?$/;
@@ -285,6 +372,7 @@ async function saveToLibrary(issuePath) {
 async function handleRead(ctx, url, res) {
 	const issuePath = url.searchParams.get('path');
 	if (!issuePath || issuePath.includes('..') || !/^[0-9a-z_]+(?:\/[0-9a-z_.:-]+){1,3}$/i.test(issuePath)) return fail(res, 'invalid issue path', 400);
+	if (issuePath.startsWith(`${COGREV_MAG_KEY}/`)) return fail(res, 'podcast episodes have no epub to save', 400);
 	try {
 		const file = await saveToLibrary(issuePath);
 		sendJson(res, 200, { saved: true, file });
@@ -621,16 +709,309 @@ function resolveIssuePath(issuePath) {
 	return { mag, source, date, logical, candidates };
 }
 
+// —— cogrev 数据层 ——
+
+function cogrevCacheFile() {
+	return path.join(cacheDir, 'cogrev-data.json');
+}
+
+/** 拉取 episodes.json + 站点 sitemap（磁盘缓存；网络失败回退上一份缓存）。 */
+async function loadCogrevData() {
+	if (cogrevCache.data && Date.now() - cogrevCache.at < COGREV_TTL_MS) return cogrevCache.data;
+	if (cogrevCache.inflight) return cogrevCache.inflight;
+	const task = (async () => {
+		try {
+			await fs.mkdir(cacheDir, { recursive: true });
+			const [episodesRes, sitemapRes] = await Promise.all([
+				fetch(`https://raw.githubusercontent.com/${COGREV_REPO.owner}/${COGREV_REPO.repo}/${COGREV_REPO.branch}/${COGREV_REPO.dataPath}/episodes.json`, {
+					headers: { 'user-agent': 'dsh-journal-reader-plugin' },
+					signal: AbortSignal.timeout(30000)
+				}),
+				// sitemap 只是锦上添花（编号校验 + 站内链接），失败不阻塞。
+				fetch(`${COGREV_SITE}/sitemap.xml`, { headers: { 'user-agent': 'dsh-journal-reader-plugin' }, signal: AbortSignal.timeout(15000) }).catch(() => null)
+			]);
+			if (!episodesRes.ok) throw new Error(`cogrev episodes.json HTTP ${episodesRes.status}`);
+			const data = await episodesRes.json();
+			const pages = [];
+			if (sitemapRes && sitemapRes.ok) {
+				const xml = await sitemapRes.text();
+				for (const m of xml.matchAll(/<loc>\s*(https:\/\/cogrev\.qiaomu\.ai\/ep\/(\d{3})-[^<]+?\.html)\s*<\/loc>/gi)) {
+					pages.push({ url: m[1], num: Number(m[2]), file: m[1].slice(m[1].lastIndexOf('/') + 1) });
+				}
+			}
+			const payload = { at: Date.now(), data, pages };
+			await fs.writeFile(cogrevCacheFile(), JSON.stringify(payload)).catch(() => {});
+			cogrevCache.data = payload;
+			cogrevCache.at = payload.at;
+			return payload;
+		} catch (error) {
+			try {
+				const saved = JSON.parse(await fs.readFile(cogrevCacheFile(), 'utf8'));
+				if (saved && saved.data) {
+					cogrevCache.data = saved;
+					cogrevCache.at = saved.at || 0;
+					return saved;
+				}
+			} catch {}
+			throw error;
+		} finally {
+			cogrevCache.inflight = null;
+		}
+	})();
+	cogrevCache.inflight = task;
+	return task;
+}
+
+function cogrevNorm(s) {
+	return String(s).toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+/**
+ * 给每期对上编号与链接。
+ * 先用标题 slug 前缀匹配 sitemap 文件名（拿到确切的期号和站内单集页），
+ * 匹配不上的按日期升序位置补号（001 = 最早一期，与 zh/NNN.html 的编号一致）。
+ */
+function cogrevNumbering(data, pages) {
+	const episodes = Array.isArray(data.episodes) ? data.episodes.slice() : [];
+	episodes.sort((a, b) => (String(a.date) < String(b.date) ? -1 : String(a.date) > String(b.date) ? 1 : 0));
+	const slugIndex = (pages || []).map((p) => ({
+		p,
+		norm: cogrevNorm(String(p.file || '').replace(/^\d{3}-/, '').replace(/\.html$/, ''))
+	}));
+	const matched = new Map();
+	const usedNums = new Set();
+	for (const ep of episodes) {
+		const norm = cogrevNorm(ep.title || '').slice(0, 24);
+		if (!norm) continue;
+		for (const cand of slugIndex) {
+			if (!usedNums.has(cand.p.num) && cand.norm.startsWith(norm)) {
+				matched.set(ep, cand.p);
+				usedNums.add(cand.p.num);
+				break;
+			}
+		}
+	}
+	const taken = new Set(usedNums);
+	const issues = episodes.map((ep, index) => {
+		const hit = matched.get(ep) || null;
+		// sitemap 匹配到的编号是权威值，直接用；
+		// 兜底编号才需要避让已占用的号（理论上极少发生）。
+		let num;
+		if (hit) {
+			num = hit.num;
+		} else {
+			num = index + 1;
+			while (taken.has(num) && num < 1000) num += 1;
+		}
+		taken.add(num);
+		return {
+			num,
+			dir: `ep${num}`,
+			date: ep.date || '',
+			en: ep.title || '',
+			duration: Number.isFinite(ep.duration) ? ep.duration : null,
+			audio: /^https:\/\//i.test(String(ep.audio || '')) ? ep.audio : null,
+			link: hit ? hit.url : (/^https:\/\//i.test(String(ep.link || '')) ? ep.link : null),
+			official: /^https:\/\//i.test(String(ep.link || '')) ? ep.link : null,
+			description: String(ep.description || ''),
+			logicalPath: `${COGREV_MAG_KEY}/ep${num}`,
+			path: `${COGREV_MAG_KEY}/ep${num}`
+		};
+	});
+	issues.sort((a, b) => (a.num < b.num ? 1 : a.num > b.num ? -1 : 0));
+	return issues;
+}
+
+async function cogrevMagazine() {
+	const mag = MAGAZINES.find((m) => m.key === COGREV_MAG_KEY);
+	const { data, pages } = await loadCogrevData();
+	const issues = cogrevNumbering(data, pages);
+	return {
+		...mag,
+		issues,
+		latest: issues[0] ?? null,
+		error: null,
+		repo: { owner: COGREV_REPO.owner, repo: COGREV_REPO.repo, branch: COGREV_REPO.branch },
+		site: COGREV_SITE
+	};
+}
+
+function parseCogrevNum(issuePath) {
+	const m = /^ep(\d{1,4})$/.exec(String(issuePath || '').split('/')[1] || '');
+	return m ? Number(m[1]) : null;
+}
+
+async function cogrevIssueMeta(issuePath) {
+	const num = parseCogrevNum(issuePath);
+	if (!num) throw Object.assign(new Error('invalid cogrev episode path'), { status: 400 });
+	const mag = MAGAZINES.find((m) => m.key === COGREV_MAG_KEY);
+	const { data, pages } = await loadCogrevData();
+	const issue = cogrevNumbering(data, pages).find((i) => i.num === num);
+	if (!issue) throw Object.assign(new Error('episode not found'), { status: 404 });
+	return {
+		path: issuePath,
+		dir: issue.dir,
+		date: issue.date,
+		title: `No.${num} · ${issue.date}`,
+		magazine: mag.title,
+		cogrev: true,
+		zhContent: true,
+		num,
+		en: issue.en,
+		audio: issue.audio,
+		duration: issue.duration,
+		official: issue.link || issue.official || null,
+		officialBrief: issue.description,
+		repo: { owner: COGREV_REPO.owner, repo: COGREV_REPO.repo, branch: COGREV_REPO.branch },
+		chapters: [
+			{ index: 0, title: '中文精读', href: `zh/${num}.html`, kind: 'article' },
+			{ index: 1, title: '英文文稿', href: `tr/${num}`, kind: 'article' },
+			{ index: 2, title: '官方简介（英文）', href: `desc/${num}`, kind: 'section' }
+		]
+	};
+}
+
+/** 拉取某一期的中文精读 HTML 片段（内存 + 磁盘双层缓存）。 */
+async function loadCogrevChapter(num) {
+	const hit = cogrevChapterCache.get(num);
+	if (hit && Date.now() - hit.at < COGREV_CH_TTL_MS) return hit.html;
+	const target = path.join(cacheDir, `cogrev-zh-${num}.html`);
+	try {
+		const stat = await fs.stat(target);
+		if (stat.isFile() && stat.size > 0) {
+			const html = await fs.readFile(target, 'utf8');
+			cogrevChapterCache.set(num, { at: Date.now(), html });
+			return html;
+		}
+	} catch {}
+	const padded = String(num).padStart(3, '0');
+	const res = await fetch(`https://raw.githubusercontent.com/${COGREV_REPO.owner}/${COGREV_REPO.repo}/${COGREV_REPO.branch}/${COGREV_REPO.dataPath}/zh/${padded}.html`, {
+		headers: { 'user-agent': 'dsh-journal-reader-plugin' },
+		signal: AbortSignal.timeout(30000)
+	});
+	if (!res.ok) throw new Error(`cogrev chapter download failed: HTTP ${res.status}`);
+	const html = await res.text();
+	await fs.writeFile(target, html).catch(() => {});
+	cogrevChapterCache.set(num, { at: Date.now(), html });
+	return html;
+}
+
+/** episodes.json 的英文官方简介转成段落 HTML（先转义再包 p，杜绝注入）。 */
+function cogrevDescHtml(description) {
+	return String(description || '')
+		.split(/\n{2,}/)
+		.map((para) => para.replace(/\s*\n\s*/g, ' ').trim())
+		.filter(Boolean)
+		.map((para) => `<p>${para.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`)
+		.join('\n');
+}
+
+/**
+ * 从 cogrev 站点单集页提取英文文稿，转成段落 HTML。
+ *
+ * 单集页把文稿放在 <div class="transcript-text">…</div> 里，纯文本、
+ * 按空行分段（没有 p/br 标签）。这里逐层计数 div 找到配对的关闭标签，
+ * 解码实体后整体重新转义再包 <p>，保证进阅读器的只有干净段落。
+ * 原始页面缓存到磁盘，解析逻辑改进后无需重新下载。
+ */
+async function cogrevTranscriptHtml(num, pageUrl) {
+	const cacheKey = `tr${num}`;
+	const hit = cogrevChapterCache.get(cacheKey);
+	if (hit && Date.now() - hit.at < COGREV_CH_TTL_MS) return hit.html;
+	const target = path.join(cacheDir, `cogrev-tr-${num}.html`);
+	let page = null;
+	try {
+		const stat = await fs.stat(target);
+		if (stat.isFile() && stat.size > 0) page = await fs.readFile(target, 'utf8');
+	} catch {}
+	if (!page) {
+		if (!pageUrl || !/^https:\/\/cogrev\.qiaomu\.ai\/ep\//i.test(pageUrl)) {
+			throw Object.assign(new Error('this episode has no cogrev page link for the transcript'), { status: 404 });
+		}
+		const res = await fetch(pageUrl, {
+			headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) dsh-journal-reader-plugin' },
+			signal: AbortSignal.timeout(30000)
+		});
+		if (!res.ok) throw new Error(`cogrev episode page HTTP ${res.status}`);
+		page = await res.text();
+		await fs.writeFile(target, page).catch(() => {});
+	}
+	const openTag = '<div class="transcript-text"';
+	const start = page.indexOf(openTag);
+	if (start < 0) throw Object.assign(new Error('transcript container not found on the episode page'), { status: 502 });
+	// 开标签可能带 lang 等属性，先跳到它的「>」再数 div 层级。
+	const openEnd = page.indexOf('>', start);
+	if (openEnd < 0) throw Object.assign(new Error('transcript container not closed'), { status: 502 });
+	let depth = 0;
+	let end = -1;
+	const tagRe = /<\/?div\b[^>]*>/g;
+	tagRe.lastIndex = openEnd + 1;
+	for (const m of page.matchAll(tagRe)) {
+		if (m[0].startsWith('</')) depth -= 1;
+		else depth += 1;
+		if (depth === 0) { end = m.index; break; }
+	}
+	if (end < 0) throw Object.assign(new Error('transcript container not closed'), { status: 502 });
+	const inner = page.slice(openEnd + 1, end);
+	const paras = inner
+		.split(/\n\s*\n+/)
+		.map((para) => decodeEntities(para.replace(/\s*\n\s*/g, ' ').trim()))
+		.filter((para) => para.length > 1)
+		.map((para) => `<p>${para.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`);
+	const html = [
+		'<p><em>文稿来源：Megaphone 音频 + 豆包语音识别，机器转写可能有识别错误；对照中文由 AI 翻译。</em></p>',
+		...paras
+	].join('\n');
+	cogrevChapterCache.set(cacheKey, { at: Date.now(), html });
+	return html;
+}
+
+const AUDIO_URL_RE = /^https:\/\/[^\s]+\/[^\s]*\.(mp3|m4a|aac|ogg|opus|wav)(\?[^\s]*)?$/i;
+
+/** 同源代理播客单集的 mp3：转发 Range，浏览器拖进度条才能秒拖。 */
+async function handleAudio(ctx, url, req, res) {
+	const num = Number(url.searchParams.get('ep'));
+	if (!Number.isInteger(num) || num <= 0) return fail(res, 'invalid episode number', 400);
+	try {
+		const { data, pages } = await loadCogrevData();
+		const issue = cogrevNumbering(data, pages).find((i) => i.num === num);
+		if (!issue || !issue.audio || !AUDIO_URL_RE.test(issue.audio)) {
+			return fail(res, 'this episode has no audio url', 404);
+		}
+		const headers = { 'user-agent': 'dsh-journal-reader-plugin' };
+		if (req.headers.range) headers.range = req.headers.range;
+		const upstream = await fetch(issue.audio, { headers, redirect: 'follow' });
+		if (upstream.status !== 200 && upstream.status !== 206) {
+			return fail(res, `audio upstream HTTP ${upstream.status}`, 502);
+		}
+		res.statusCode = upstream.status;
+		for (const name of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+			const value = upstream.headers.get(name);
+			if (value) res.setHeader(name, value);
+		}
+		if (!upstream.headers.get('content-type')) res.setHeader('content-type', 'audio/mpeg');
+		res.setHeader('cache-control', 'private, max-age=86400');
+		if (upstream.body) Readable.fromWeb(upstream.body).pipe(res);
+		else res.end();
+	} catch (error) {
+		if (!res.headersSent) fail(res, error.message || error, 502);
+		else if (!res.writableEnded) res.end();
+	}
+}
+
 async function handleIssues(ctx, url, res) {
 	const force = url.searchParams.get('refresh') === '1';
-	if (force) parsedCache.clear();
+	if (force) {
+		parsedCache.clear();
+		cogrevCache.at = 0;
+	}
 	try {
-		// 每个源一次 tree 请求；某个源挂了不影响其它源。
-		const results = await Promise.all(SOURCES.map(async (source) => {
-			const treeData = await fetchIssueTree(undefined, source);
-			return issuesFromTree(treeData, source);
-		}));
-		const magazines = results.flat();
+		// 每个源一次请求；某个源挂了不影响其它源。
+		const results = await Promise.allSettled([
+			...SOURCES.map(async (source) => issuesFromTree(await fetchIssueTree(undefined, source), source)),
+			cogrevMagazine()
+		]);
+		const magazines = results.flatMap((result) => (result.status === 'fulfilled' ? result.value : []));
 		const llm = ctx.get('llm');
 		sendJson(res, 200, {
 			magazines: magazines.map(summarizeMagazine),
@@ -681,6 +1062,15 @@ function summarizeMagazine(mag) {
 /** 某一刊的完整期号列表（展开时才请求）。 */
 async function handleMagIssues(ctx, url, res) {
 	const key = url.searchParams.get('mag');
+	if (key === COGREV_MAG_KEY) {
+		try {
+			const magazine = await cogrevMagazine();
+			sendJson(res, 200, { key, issues: magazine.issues, latest: magazine.latest || null });
+		} catch (error) {
+			fail(res, error.message || error, 502);
+		}
+		return;
+	}
 	const mag = MAGAZINES.find((m) => m.key === key);
 	if (!mag) return fail(res, 'unknown magazine', 404);
 	const source = sourceById(mag.source);
@@ -811,6 +1201,14 @@ async function handleAsset(ctx, url, res) {
 async function handleIssue(ctx, url, res) {
 	const issuePath = url.searchParams.get('path');
 	if (!issuePath || issuePath.includes('..') || !/^[0-9a-z_]+(?:\/[0-9a-z_.:-]+){1,3}$/i.test(issuePath)) return fail(res, 'invalid issue path', 400);
+	if (issuePath.startsWith(`${COGREV_MAG_KEY}/`)) {
+		try {
+			sendJson(res, 200, await cogrevIssueMeta(issuePath));
+		} catch (error) {
+			fail(res, error.message || error, error.status || 404);
+		}
+		return;
+	}
 	try {
 		const entry = await ensureParsed(issuePath);
 		sendJson(res, 200, entry.meta);
@@ -823,6 +1221,25 @@ async function handleChapter(ctx, url, res) {
 	const issuePath = url.searchParams.get('path');
 	const index = Number(url.searchParams.get('index'));
 	if (!issuePath || !Number.isInteger(index) || index < 0) return fail(res, 'invalid chapter request', 400);
+	if (issuePath.startsWith(`${COGREV_MAG_KEY}/`)) {
+		try {
+			const meta = await cogrevIssueMeta(issuePath);
+			const chapter = meta.chapters[index];
+			if (!chapter) return fail(res, 'chapter index out of range', 404);
+			let html;
+			if (chapter.href.startsWith('zh/')) {
+				html = sanitizeHtml(await loadCogrevChapter(meta.num), issuePath, chapter.href);
+			} else if (chapter.href.startsWith('tr/')) {
+				html = await cogrevTranscriptHtml(meta.num, meta.official);
+			} else {
+				html = cogrevDescHtml(meta.officialBrief);
+			}
+			sendJson(res, 200, { index, title: chapter.title, html });
+		} catch (error) {
+			fail(res, error.message || error, error.status || 404);
+		}
+		return;
+	}
 	try {
 		const entry = await ensureParsed(issuePath);
 		const chapter = entry.meta.chapters[index];
@@ -922,6 +1339,20 @@ async function handleTranslate(ctx, req, res) {
 	const text = typeof body.text === 'string' ? body.text.trim() : '';
 	if (!text) return fail(res, 'empty text', 400);
 	if (text.length > 8000) return fail(res, 'text too long (max 8000 chars)', 400);
+	// engine=google：显式走谷歌翻译（跳过 LLM）；默认先走 LLM，被内容过滤拒时自动落谷歌。
+	const engine = body.engine === 'google' ? 'google' : 'llm';
+	if (engine === 'google') {
+		try {
+			const value = await googleTranslate(text);
+			res.statusCode = 200;
+			res.setHeader('content-type', 'text/plain; charset=utf-8');
+			res.setHeader('cache-control', 'no-store');
+			res.end(value);
+		} catch (error) {
+			fail(res, `google translate failed: ${error.message || error}`, 502);
+		}
+		return;
+	}
 	if (transCache.has(text)) {
 		res.statusCode = 200;
 		res.setHeader('content-type', 'text/plain; charset=utf-8');
@@ -958,19 +1389,37 @@ async function handleTranslate(ctx, req, res) {
 			request_,
 			(text2) => { if (!aborted) res.write(text2); },
 			null,
-			(attempt, delay) => { if (!aborted) res.write(`\n[限流中，${Math.round(delay / 1000)} 秒后重试（第 ${attempt} 次）…]\n`); },
+			(attempt, delay) => { if (!aborted) res.write(`\n[上游中断/限流，${Math.round(delay / 1000)} 秒后自动重试（第 ${attempt} 次）…]\n`); },
 			() => aborted
 		));
 		if (result.aborted) return;
+		if (result.error && isContentFilterError(result.error)) {
+			// 渠道审查拒译：谷歌翻译没有内容过滤，自动兜底（并写进 LLM 缓存，
+			// 下次同段落直接命中，不再走一次注定失败的 LLM 请求）。
+			try {
+				const value = await googleTranslate(text);
+				transCache.set(text, value);
+				if (transCache.size > 400) transCache.delete(transCache.keys().next().value);
+				if (!aborted) res.write(value);
+				return;
+			} catch (googleError) {
+				if (!aborted) res.write('\n\n' + contentFilterNote('翻译') + `\n（谷歌翻译兜底也失败：${googleError.message || googleError}）`);
+				return;
+			}
+		}
 		if (result.error) {
-			const note = result.error.message ? `\n\n[翻译失败：${result.error.message}]` : '\n\n[翻译失败]';
+			const note = result.error.message ? `\n\n[翻译失败：${result.error.message}（可再点一次「译」重试）]` : '\n\n[翻译失败]';
 			res.write(note);
 		} else if (result.text) {
 			transCache.set(text, result.text);
 			if (transCache.size > 400) transCache.delete(transCache.keys().next().value);
 		}
 	} catch (error) {
-		if (!aborted) res.write(`\n\n[翻译失败：${error.message || error}]`);
+		if (!aborted) {
+			res.write(isContentFilterError(error)
+				? '\n\n' + contentFilterNote('翻译')
+				: `\n\n[翻译失败：${error.message || error}]`);
+		}
 	} finally {
 		req.off('aborted', onAbort);
 		res.off('close', onAbort);
@@ -1311,11 +1760,17 @@ async function handleExplain(ctx, url, res, req) {
 		));
 		if (result.aborted) return;
 		if (result.error) {
-			const note = result.error.message ? `\n\n[AI 讲解失败：${result.error.message}]` : '\n\n[AI 讲解失败]';
+			const note = isContentFilterError(result.error)
+				? '\n\n' + contentFilterNote('AI 讲解')
+				: result.error.message ? `\n\n[AI 讲解失败：${result.error.message}]` : '\n\n[AI 讲解失败]';
 			res.write(note);
 		}
 	} catch (error) {
-		if (!aborted) res.write(`\n\n[AI 讲解失败：${error.message || error}]`);
+		if (!aborted) {
+			res.write(isContentFilterError(error)
+				? '\n\n' + contentFilterNote('AI 讲解')
+				: `\n\n[AI 讲解失败：${error.message || error}]`);
+		}
 	} finally {
 		req.off('aborted', onAbort);
 		res.off('close', onAbort);
@@ -1384,11 +1839,17 @@ async function handleAsk(ctx, req, res) {
 		));
 		if (result.aborted) return;
 		if (result.error) {
-			const note = result.error.message ? `\n\n[回答失败：${result.error.message}]` : '\n\n[回答失败]';
+			const note = isContentFilterError(result.error)
+				? '\n\n' + contentFilterNote('回答')
+				: result.error.message ? `\n\n[回答失败：${result.error.message}]` : '\n\n[回答失败]';
 			send({ type: 'text', text: note });
 		}
 	} catch (error) {
-		if (!aborted) send({ type: 'text', text: `\n\n[回答失败：${error.message || error}]` });
+		if (!aborted) {
+			send({ type: 'text', text: isContentFilterError(error)
+				? '\n\n' + contentFilterNote('回答')
+				: `\n\n[回答失败：${error.message || error}]` });
+		}
 	} finally {
 		req.off('aborted', onAbort);
 		res.off('close', onAbort);
@@ -1690,6 +2151,7 @@ async function handle(ctx, req, res) {
 		if (route === '/read') return await handleRead(ctx, url, res);
 		if (route === '/pdf') return await handlePdf(ctx, url, res);
 		if (route === '/asset') return await handleAsset(ctx, url, res);
+		if (route === '/audio') return await handleAudio(ctx, url, req, res);
 		if (route === '/explain') return await handleExplain(ctx, url, res, req);
 		if (route === '/dict') return await handleDict(ctx, url, res);
 		if (route === '/voices') return await handleVoices(ctx, res);
@@ -1701,6 +2163,9 @@ async function handle(ctx, req, res) {
 }
 
 export const inject = ['webServer'];
+
+// 导出 cogrev 数据管线函数，供本地集成测试使用；Host 只读 apply/inject/Config。
+export { loadCogrevData, cogrevNumbering, cogrevMagazine, cogrevIssueMeta, loadCogrevChapter, cogrevTranscriptHtml, cogrevDescHtml, googleTranslate };
 
 export function apply(ctx, config) {
 	LIBRARY_DIR = config && config.libraryDir && String(config.libraryDir).trim()

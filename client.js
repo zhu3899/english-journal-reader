@@ -77,7 +77,12 @@ window.__ModuleLoader__.load({
 			speechRate: '语速',
 			speechVoice: '音色',
 			speechLoading: '合成中…',
-			speechCloudGroup: '云端神经语音'
+			speechCloudGroup: '云端神经语音',
+			listen: '节目音频',
+			official: '原文页面',
+			deepRead: '中文精读',
+			transcript: '英文文稿',
+			officialBrief: '官方简介（英文）'
 		};
 		const en = {
 			panel: 'Journal Reader',
@@ -140,7 +145,12 @@ window.__ModuleLoader__.load({
 			speechRate: 'Speed',
 			speechVoice: 'Voice',
 			speechLoading: 'Synthesizing…',
-			speechCloudGroup: 'Cloud neural voices'
+			speechCloudGroup: 'Cloud neural voices',
+			listen: 'Episode audio',
+			official: 'Episode page',
+			deepRead: 'Deep read',
+			transcript: 'Transcript (EN)',
+			officialBrief: 'Official brief (EN)'
 		};
 
 		const CSS = [
@@ -276,7 +286,12 @@ window.__ModuleLoader__.load({
 			'.jr-sentence[data-state="active"]{background-color:color-mix(in srgb,var(--dsw-alias-brand-primary) 28%,transparent);box-shadow:inset 0 -2px 0 var(--dsw-alias-brand-primary)}',
 			'.jr-sentence[data-state="done"]{background-color:var(--dsw-alias-bg-layer-2)}',
 			'.jr-para-btn[data-role="speak"]{right:auto;left:0;top:-12px}',
-			'.jr-speak-word{text-decoration:underline dotted var(--dsw-alias-brand-primary);text-underline-offset:3px;cursor:pointer}'
+			'.jr-speak-word{text-decoration:underline dotted var(--dsw-alias-brand-primary);text-underline-offset:3px;cursor:pointer}',
+			// —— 播客单集（cogrev）：音频条与期号列表的标题行 ——
+			'.jr-audio-bar{display:flex;align-items:center;gap:10px;flex:none;padding:8px 14px;border-bottom:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}',
+			'.jr-audio-bar audio{flex:1;min-width:0;height:36px}',
+			'.jr-audio-label{font-size:12px;color:var(--dsw-alias-label-secondary);white-space:nowrap}',
+			'.jr-issue-title{display:block;font-size:12px;opacity:.72;margin-top:2px;text-align:left;line-height:1.35;white-space:normal}'
 		].join('\n');
 
 		function insertStyles(css) {
@@ -659,6 +674,21 @@ window.__ModuleLoader__.load({
 				this.voiceURI = voiceURI || '';
 				this.emit();
 			}
+			/**
+			 * 为一段文本挑音色。
+			 * 用户没显式选过音色（自动档）而文本是中文时，换用中文声线——
+			 * 默认的英文声线念中文几乎不可听；用户明确选过的音色永远尊重。
+			 */
+			resolveVoice(text) {
+				const preferred = this.voiceURI || 'en-US-AvaNeural';
+				if (!this.voiceURI && this.voices.length && /[\u4e00-\u9fff]/.test(String(text || '').slice(0, 400))) {
+					const zhVoice = this.voices.find((v) => v.id === 'zh-CN-XiaoxiaoNeural')
+						|| this.voices.find((v) => /^zh-CN/.test(v.id || ''))
+						|| this.voices.find((v) => /^zh/.test(v.id || ''));
+					if (zhVoice) return zhVoice.id;
+				}
+				return preferred;
+			}
 			mark(index, state) {
 				const sentence = this.sentences[index];
 				if (sentence && sentence.el && sentence.el.isConnected) sentence.el.setAttribute('data-state', state);
@@ -796,7 +826,7 @@ window.__ModuleLoader__.load({
 			async synthSegment(sentences) {
 				const text = sentences.map((s) => String(s.text || '').trim()).join(' ');
 				const rate = this.rate;
-				const result = await this.synthesize(text, this.voiceURI || 'en-US-AvaNeural', rate);
+				const result = await this.synthesize(text, this.resolveVoice(text), rate);
 				return { ...result, rate };
 			}
 			/** 预取下一段，让播放到段尾时音频已经就绪。 */
@@ -1181,24 +1211,30 @@ window.__ModuleLoader__.load({
 			const shown = issues.slice(0, page * PAGE_SIZE);
 			const byMonth = mag.cadence !== 'monthly';
 
-			const issueRow = (issue, isLatest) => h('div', {
-				key: issue.logicalPath || issue.path,
-				style: { display: 'flex', alignItems: 'center' }
-			},
-				h('button', { className: 'jr-issue', style: { flex: 1 }, onClick: () => onOpen(issue.logicalPath || issue.path) },
-					// 徽标放在日期里，跟日期挨着；否则 flex 会把它们甩到行的另一头。
-					h('span', { className: 'jr-issue-date' },
-						issue.date,
-						isLatest ? h('span', { className: 'jr-issue-latest' }, t('latest')) : null,
-						savedSet && savedSet.has(issue.logicalPath || issue.path) ? h('span', { className: 'jr-issue-saved' }, t('saved')) : null
-					)
-				),
-				h('a', {
-					className: 'jr-link',
-					href: `https://github.com/${mag.repo ? mag.repo.owner : 'hehonghui'}/${mag.repo ? mag.repo.repo : 'awesome-english-ebooks'}/tree/${mag.repo ? mag.repo.branch : 'master'}/${issue.path}`,
-					target: '_blank', rel: 'noreferrer'
-				}, t('onGithub'))
-			);
+			const issueRow = (issue, isLatest) => {
+				// cogrev 单集带站内单集页链接；期刊类回落到 GitHub 目录页。
+				const issueLink = issue.link
+					|| `https://github.com/${mag.repo ? mag.repo.owner : 'hehonghui'}/${mag.repo ? mag.repo.repo : 'awesome-english-ebooks'}/tree/${mag.repo ? mag.repo.branch : 'master'}/${issue.path}`;
+				return h('div', {
+					key: issue.logicalPath || issue.path,
+					style: { display: 'flex', alignItems: 'center' }
+				},
+					h('button', { className: 'jr-issue', style: { flex: 1 }, onClick: () => onOpen(issue.logicalPath || issue.path) },
+						// 徽标放在日期里，跟日期挨着；否则 flex 会把它们甩到行的另一头。
+						h('span', { className: 'jr-issue-date' },
+							issue.num ? `No.${issue.num} · ${issue.date}` : issue.date,
+							isLatest ? h('span', { className: 'jr-issue-latest' }, t('latest')) : null,
+							savedSet && savedSet.has(issue.logicalPath || issue.path) ? h('span', { className: 'jr-issue-saved' }, t('saved')) : null
+						),
+						issue.en ? h('span', { className: 'jr-issue-title' }, issue.en) : null
+					),
+					h('a', {
+						className: 'jr-link',
+						href: issueLink,
+						target: '_blank', rel: 'noreferrer'
+					}, issue.link ? t('official') : t('onGithub'))
+				);
+			};
 
 			// 页内按月分组；周刊每月一期，杂志每月多期。
 			const months = [];
@@ -1760,6 +1796,7 @@ window.__ModuleLoader__.load({
 				setTransMap({});
 				// 换章就关掉「对照」：新章节不该一进来就自动翻译。
 				// 首次加载要保留 session 里恢复的开关，所以只在此后生效。
+				// 播客单集也一样：不自动翻译，要不要对照由用户手动开。
 				if (metaRef.current) setDual(false);
 				metaRef.current = meta;
 				const controller = new AbortController();
@@ -1789,7 +1826,8 @@ window.__ModuleLoader__.load({
 					let rect;
 					try { rect = selection.getRangeAt(0).getBoundingClientRect(); } catch { setPopup(null); return; }
 					if (!rect || (rect.width === 0 && rect.height === 0)) { setPopup(null); return; }
-					const isWord = /^[\p{L}][\p{L}'’-]*$/u.test(text);
+					// 中文选中内容不是「查词」对象（词典 API 只收英文词），按句子讲解处理。
+					const isWord = /^[\p{L}][\p{L}'’-]*$/u.test(text) && !/\p{Script=Han}/u.test(text);
 					setPopup({ text, rect: { left: rect.left + rect.width / 2, top: rect.top, bottom: rect.bottom }, isWord });
 				};
 				const onKey = (event) => { if (event.key === 'Escape') setPopup(null); };
@@ -1904,13 +1942,29 @@ window.__ModuleLoader__.load({
 				engine.play(sentences, index < 0 ? 0 : index);
 			}, [blocks]);
 
+			/**
+			 * 识别一条翻译结果是不是失败说明。Host 对翻译错误不返回 HTTP 错误码，
+			 * 而是在流末尾追加「[翻译失败：…]」文本；这类结果绝不能进缓存，
+			 * 否则假结果永远命中，段落就再也翻不了（历史上已经这样毒过缓存）。
+			 */
+			const TRANS_FAILURE_RE = /\[(?:翻译|回答|AI 讲解)失败/;
+			const looksLikeFailure = (value) => TRANS_FAILURE_RE.test(String(value || ''));
+			/** 去掉 Host 写进流里的重试提示行（「[上游中断/限流，N 秒后自动重试…]」），只留正文。 */
+			const stripRetryNotes = (value) => String(value || '').replace(/\[上游中断[^\]]*\]\n?/g, '').trim();
+
 			const translateBlock = useCallback((index, text) => {
 				const cache = readJson(TRANS_KEY, {});
 				const key = hashStr(text);
 				const cached = cache[key];
 				if (cached) {
-					setTransMap((current) => ({ ...current, [index]: { state: 'done', text: cached } }));
-					return;
+					// 历史版本会把失败说明缓存下来；发现是失败文本就清掉重新请求。
+					if (looksLikeFailure(cached)) {
+						delete cache[key];
+						writeJson(TRANS_KEY, cache);
+					} else {
+						setTransMap((current) => ({ ...current, [index]: { state: 'done', text: cached } }));
+						return;
+					}
 				}
 				if (transAbortsRef.current.size === 0) transAbortsRef.current = new Set();
 				const controller = new AbortController();
@@ -1920,9 +1974,15 @@ window.__ModuleLoader__.load({
 					setTransMap((map) => (map[index] && map[index].state === 'loading' ? { ...map, [index]: { state: 'loading', text: current } } : map));
 				})
 					.then((final) => {
-						setTransMap((map) => ({ ...map, [index]: { state: 'done', text: final } }));
+						const clean = stripRetryNotes(final);
+						if (looksLikeFailure(clean)) {
+							// 失败说明只进界面状态，不进缓存——再点一次「译」就是真重试。
+							setTransMap((map) => ({ ...map, [index]: { state: 'error', text: clean } }));
+							return;
+						}
+						setTransMap((map) => ({ ...map, [index]: { state: 'done', text: clean } }));
 						const store = readJson(TRANS_KEY, {});
-						store[key] = final;
+						store[key] = clean;
 						writeJson(TRANS_KEY, store);
 					})
 					.catch((err) => {
@@ -1935,17 +1995,11 @@ window.__ModuleLoader__.load({
 			const toggleTranslate = useCallback((index, text) => {
 				setTransMap((current) => {
 					const entry = current[index];
-					if (entry && (entry.state === 'done' || entry.state === 'loading')) {
-						if (entry.state === 'done') return { ...current, [index]: { state: 'hidden' } };
-						return current;
-					}
+					if (entry && entry.state === 'loading') return current;
+					if (entry && entry.state === 'error') return current; // 错误态：落到下面的重试
+					if (entry && entry.state === 'done') return { ...current, [index]: { state: 'hidden' } };
 					return current;
 				});
-				const cache = readJson(TRANS_KEY, {});
-				if (cache[hashStr(text)]) {
-					translateBlock(index, text);
-					return;
-				}
 				translateBlock(index, text);
 			}, [translateBlock]);
 
@@ -2123,7 +2177,10 @@ window.__ModuleLoader__.load({
 			);
 
 			const chapters = meta ? meta.chapters : [];
-			const issueTitle = meta ? `${meta.date}` : t('opening');
+			const issueTitle = meta ? (meta.title || meta.date) : t('opening');
+			// 播客单集当前章是否为英文文稿章——只有它有可对照的英文正文。
+			const enChapter = Boolean(meta && meta.cogrev && meta.chapters[chapterIndex]
+				&& String(meta.chapters[chapterIndex].href || '').startsWith('tr/'));
 
 			return h('div', { className: 'jr-reader' },
 				h('div', { className: 'jr-topbar' },
@@ -2144,7 +2201,8 @@ window.__ModuleLoader__.load({
 						}
 					}, h(SpeakerIcon, null), ' ', t('readAloud')),
 					h('button', { className: 'jr-btn', 'data-active': chatOpen || undefined, onClick: () => setChatOpen((open) => !open) }, t('chat')),
-					viewMode === 'text' ? h('button', { className: 'jr-btn', 'data-active': dual || undefined, onClick: () => setDual(!dual) }, t('dual')) : null,
+					// 期刊一直显示；播客单集只在英文文稿章显示（中文章没有可对照的翻译）。
+					viewMode === 'text' && (!(meta && meta.cogrev) || enChapter) ? h('button', { className: 'jr-btn', 'data-active': dual || undefined, onClick: () => setDual(!dual) }, t('dual')) : null,
 					meta && meta.files && meta.files.pdf ? h('button', {
 						className: 'jr-btn', 'data-active': viewMode === 'pdf' || undefined,
 						onClick: () => setModePref(viewMode === 'pdf' ? 'text' : 'pdf')
@@ -2153,7 +2211,12 @@ window.__ModuleLoader__.load({
 						className: 'jr-link',
 						href: `https://raw.githubusercontent.com/${meta.repo ? meta.repo.owner : 'hehonghui'}/${meta.repo ? meta.repo.repo : 'awesome-english-ebooks'}/${meta.repo ? meta.repo.branch : 'master'}/${(meta.repoPath || meta.path).split('/').map(encodeURIComponent).join('/')}/${encodeURIComponent(meta.files.epub)}`,
 						target: '_blank', rel: 'noreferrer'
-					}, t('download')) : null
+					}, t('download')) : null,
+					meta && meta.official ? h('a', {
+						className: 'jr-link',
+						href: meta.official,
+						target: '_blank', rel: 'noreferrer'
+					}, t('official')) : null
 				),
 				speechOpen ? h(SpeechBar, {
 					speech, t,
@@ -2164,6 +2227,11 @@ window.__ModuleLoader__.load({
 					onVoice: changeSpeechVoice,
 					onClose: () => setSpeechOpen(false)
 				}) : null,
+				// 播客单集自带节目音频：同源代理，原生控件即可拖进度、调速交给系统。
+				meta && meta.cogrev && meta.audio ? h('div', { className: 'jr-audio-bar' },
+					h('span', { className: 'jr-audio-label' }, t('listen')),
+					h('audio', { controls: true, preload: 'none', src: `/jr/api/audio?ep=${meta.num}` })
+				) : null,
 				viewMode === 'pdf' && meta && meta.files && meta.files.pdf ? h('div', { className: 'jr-body' },
 				tocOpen && chapters.length ? h('nav', { className: 'jr-toc' },
 						chapters.map((chapter) => {
@@ -2194,7 +2262,11 @@ window.__ModuleLoader__.load({
 				) : h('div', { className: 'jr-body' },
 					tocOpen && chapters.length ? h('nav', { className: 'jr-toc' },
 						chapters.map((chapter) => {
-							const title = chapter.title || chapterTitleFallback(null, chapter.index, t);
+							const title = meta && meta.cogrev
+								? (chapter.index === 0
+									? t('deepRead')
+									: String(chapter.href || '').startsWith('tr/') ? t('transcript') : t('officialBrief'))
+								: (chapter.title || chapterTitleFallback(null, chapter.index, t));
 							return h('button', {
 								key: chapter.index,
 								className: 'jr-toc-item',
@@ -2221,7 +2293,7 @@ window.__ModuleLoader__.load({
 											? h('span', null, h('span', { className: 'jr-spin', style: { width: 12, height: 12, marginRight: 6 } }), t('transLoading'))
 											: transMap[index].state === 'error' ? transMap[index].text : transMap[index].text
 									) : null,
-									block.text && block.text.length >= 2 ? h('button', {
+									block.text && block.text.length >= 2 && (!(meta && meta.cogrev) || enChapter) ? h('button', {
 										className: 'jr-para-btn',
 										title: t('translate'),
 										onClick: (event) => { event.stopPropagation(); toggleTranslate(index, block.text); }
@@ -2420,19 +2492,22 @@ window.__ModuleLoader__.load({
 			const openIssue = useCallback((issuePath) => {
 				setReader({ path: issuePath });
 				writeJson(SESSION_KEY, { reader: { path: issuePath } });
-				fetch(`/jr/api/read?path=${encodeURIComponent(issuePath)}`)
-					.then((res) => (res.ok ? res.json() : null))
-					.then((data) => {
-						if (!data || !data.saved) return;
-						setSavedSet((current) => {
-							if (current.has(issuePath)) return current;
-							const next = new Set(current);
-							next.add(issuePath);
-							writeJson(SAVED_KEY, [...next]);
-							return next;
-						});
-					})
-					.catch(() => {});
+				// 播客单集（cogrev）没有 epub 可存，跳过「读过即收藏」。
+				if (!issuePath.startsWith('08_cogrev/')) {
+					fetch(`/jr/api/read?path=${encodeURIComponent(issuePath)}`)
+						.then((res) => (res.ok ? res.json() : null))
+						.then((data) => {
+							if (!data || !data.saved) return;
+							setSavedSet((current) => {
+								if (current.has(issuePath)) return current;
+								const next = new Set(current);
+								next.add(issuePath);
+								writeJson(SAVED_KEY, [...next]);
+								return next;
+							});
+						})
+						.catch(() => {});
+				}
 			}, []);
 
 			if (reader) return h(ReaderView, {
