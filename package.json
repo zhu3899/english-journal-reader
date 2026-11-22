@@ -1,19 +1,22 @@
 {
   "name": "@local/journal-reader",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
+  "description": "长在 AI 助手里的英文外刊阅读器：经济学人、纽约客、大西洋月刊、连线、时代周刊、科学美国人，每周自动更新。",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "index.js",
     "client.js",
     "speech.py",
     "cordis.patch.yml",
-    "icon.svg"
+    "icon.svg",
+    "locale/*.json"
   ],
   "dsh": {
     "bundle": {
