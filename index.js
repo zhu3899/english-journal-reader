@@ -711,7 +711,8 @@ async function rawGithubFetch(url, options = {}) {
 			// 403/429 是通道的频控或临时拒绝（GitHub raw 对 IP 限频、公共代理
 			// 免费额度都是这个形态），网络抖动下原站也会间歇性 403——这类和
 			// 5xx 一样换下一条通道，不把单次拒绝当最终答案。
-			if (res.status === 403 || res.status === 429 || res.status >= 500) {
+			// requireOk 时连 4xx 也当「通道拒绝」继续换通道（分块续传用）。
+			if (res.status === 403 || res.status === 429 || res.status >= 500 || options.requireOk) {
 				lastResponse = res;
 				lastError = new Error(`HTTP ${res.status}`);
 				continue;
@@ -1368,6 +1369,143 @@ async function handleChapter(ctx, url, res) {
 	}
 }
 
+// —— 大文件分块续传下载 ——
+//
+// 期刊 epub 动辄 20~60MB，而到 GitHub raw 的网络是间歇性抖动（ECONNRESET /
+// 403 频控 / 大传输超时交替出现）。单次整文件请求只要中途断一次就前功尽弃。
+//
+// 这里改成「分块 + Range 续传 + 进度落盘」：
+//   - 每块 1MB，逐块请求；单块失败只重试当前块（换个通道）
+//   - 已下载的块追加写到 .part 文件并记进度，下次打开同一期接着下
+//   - 全部块到齐后重命名为正式文件
+// raw 与前缀代理都支持 Range（实测 206 + 正确 content-range），jsDelivr 有
+// 20MB 单文件上限（403），故不用于大文件。
+const BIG_CHUNK_SIZE = 1024 * 1024;
+const BIG_CHUNK_ATTEMPTS = 3;
+const BIG_CHUNK_TIMEOUT_MS = 30000;
+
+async function fetchRange(url, start, end) {
+	const res = await rawGithubFetch(url, {
+		headers: { 'user-agent': 'dsh-journal-reader-plugin', range: `bytes=${start}-${end}` },
+		// 4xx 也要换通道：频控是通道级的，不是文件级的。
+		requireOk: true
+	});
+	if (res.status === 206) return Buffer.from(await res.arrayBuffer());
+	// 有些通道忽略 Range 直接回全量：那就整体存下来，不必再分块。
+	if (res.ok) return Buffer.from(await res.arrayBuffer());
+	throw new Error(`HTTP ${res.status}`);
+}
+
+/**
+ * 下载一个大文件到磁盘，支持分块续传。
+ * 返回 { path, resumed }：resumed 表示这次是接着上次进度继续的。
+ */
+async function downloadBigFile(url, target, onProgress) {
+	await fs.mkdir(path.dirname(target), { recursive: true });
+	const partPath = `${target}.part`;
+	const metaPath = `${target}.part.json`;
+
+	let total = null;
+	let have = 0;
+	try {
+		const meta = JSON.parse(await fs.readFile(metaPath, 'utf8'));
+		if (meta && meta.url === url && Number.isFinite(meta.total)) {
+			total = meta.total;
+			have = Math.max(0, Number(meta.have) || 0);
+		}
+	} catch {}
+
+	// 先探总量（Range 请求的 content-range）。
+	if (total == null) {
+		try {
+			const probe = await rawGithubFetch(url, {
+				headers: { 'user-agent': 'dsh-journal-reader-plugin', range: 'bytes=0-0' },
+				requireOk: true
+			});
+			const cr = probe.headers.get('content-range');
+			if (cr) {
+				const m = /\/(\d+)\s*$/.exec(cr);
+				if (m) total = Number(m[1]);
+			} else if (probe.headers.get('content-length')) {
+				total = Number(probe.headers.get('content-length'));
+			}
+			try { await probe.arrayBuffer(); } catch {}
+		} catch {}
+	}
+
+	const handle = await fs.open(partPath, 'a+').catch(() => null);
+	if (!handle) {
+		// 落不了盘就退回一次性下载（小文件可用）。
+		const res = await rawGithubFetch(url, { headers: { 'user-agent': 'dsh-journal-reader-plugin' } });
+		if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`);
+		const buffer = Buffer.from(await res.arrayBuffer());
+		await fs.writeFile(target, buffer);
+		return { path: target, resumed: false };
+	}
+
+	try {
+		let offset = have;
+		if (offset > 0) {
+			const stat = await fs.stat(partPath).catch(() => null);
+			// .part 比记录的进度多说明上次写过头了，以文件实际大小为准。
+			offset = stat && stat.size > offset ? stat.size : offset;
+		}
+		for (;;) {
+			if (total != null && offset >= total) break;
+			const end = total != null ? Math.min(offset + BIG_CHUNK_SIZE, total) - 1 : offset + BIG_CHUNK_SIZE - 1;
+			let chunk = null;
+			for (let attempt = 1; attempt <= BIG_CHUNK_ATTEMPTS; attempt++) {
+				try {
+					chunk = await fetchRange(url, offset, end);
+					break;
+				} catch (error) {
+					if (attempt >= BIG_CHUNK_ATTEMPTS) throw error;
+					await new Promise((resolve) => setTimeout(resolve, 800 * attempt));
+				}
+			}
+			if (!chunk || !chunk.length) break;
+			// 通道忽略了 Range、回的是整个文件：直接写成最终文件。
+			if (total != null && chunk.length === total) {
+				await fs.writeFile(target, chunk);
+				await handle.close().catch(() => {});
+				await fs.unlink(partPath).catch(() => {});
+				await fs.unlink(metaPath).catch(() => {});
+				return { path: target, resumed: false };
+			}
+			// 续传时通道忽略了 Range：只能从头开始写。
+			if (offset > 0 && total != null && chunk.length !== end - offset + 1) {
+				await handle.truncate(0);
+				offset = 0;
+				await fs.writeFile(metaPath, JSON.stringify({ url, total, have: 0, at: Date.now() }));
+			}
+			await handle.write(chunk, 0, chunk.length, offset);
+			offset += chunk.length;
+			await fs.writeFile(metaPath, JSON.stringify({ url, total, have: offset, at: Date.now() }));
+			onProgress?.({ have: offset, total });
+			if (total == null) {
+				// 总量未知时，拿到多少算多少：下次用 Range 从断点继续。
+				break;
+			}
+		}
+		await handle.close();
+		if (total != null && offset >= total) {
+			await fs.rename(partPath, target).catch(async () => {
+				await fs.copyFile(partPath, target);
+				await fs.unlink(partPath).catch(() => {});
+			});
+			await fs.unlink(metaPath).catch(() => {});
+			return { path: target, resumed: have > 0 };
+		}
+		// 还没下完：保留 .part，下次继续。
+		const error = new Error(`partial download: ${Math.round(offset / 1024)}KB of ${total != null ? Math.round(total / 1024) + 'KB' : '?'}`);
+		error.partial = { have: offset, total };
+		throw error;
+	} catch (error) {
+		await handle.close().catch(() => {});
+		throw error;
+	}
+}
+
 async function loadEpub(issuePath, fileName, source) {
 	await fs.mkdir(cacheDir, { recursive: true });
 	const safe = issuePath.replace(/[^0-9a-z_.-]/gi, '_');
@@ -1376,13 +1514,18 @@ async function loadEpub(issuePath, fileName, source) {
 		const stat = await fs.stat(target);
 		if (stat.isFile() && stat.size > 0) return await fs.readFile(target);
 	} catch {}
-	const res = await rawGithubFetch(rawUrl(source || SOURCES[0], issuePath, fileName), {
-		headers: { 'user-agent': 'dsh-journal-reader-plugin' }
-	});
-	if (!res.ok) throw new Error(`epub download failed: HTTP ${res.status}`);
-	const buffer = Buffer.from(await res.arrayBuffer());
-	await fs.writeFile(target, buffer);
-	return buffer;
+	const url = rawUrl(source || SOURCES[0], issuePath, fileName);
+	try {
+		await downloadBigFile(url, target);
+	} catch (error) {
+		// 分块失败时若已有部分内容，报错里带上进度，用户能知道「下到哪了」。
+		if (error.partial) {
+			const pct = error.partial.total ? Math.round((error.partial.have / error.partial.total) * 100) : 0;
+			throw new Error(`epub download failed (${pct}% 已下载，下次打开会继续): ${error.message || error}`);
+		}
+		throw error;
+	}
+	return await fs.readFile(target);
 }
 
 async function loadPdf(issuePath, fileName, source) {
@@ -1393,13 +1536,17 @@ async function loadPdf(issuePath, fileName, source) {
 		const stat = await fs.stat(target);
 		if (stat.isFile() && stat.size > 0) return await fs.readFile(target);
 	} catch {}
-	const res = await rawGithubFetch(rawUrl(source || SOURCES[0], issuePath, fileName), {
-		headers: { 'user-agent': 'dsh-journal-reader-plugin' }
-	});
-	if (!res.ok) throw new Error(`pdf download failed: HTTP ${res.status}`);
-	const buffer = Buffer.from(await res.arrayBuffer());
-	await fs.writeFile(target, buffer);
-	return buffer;
+	const url = rawUrl(source || SOURCES[0], issuePath, fileName);
+	try {
+		await downloadBigFile(url, target);
+	} catch (error) {
+		if (error.partial) {
+			const pct = error.partial.total ? Math.round((error.partial.have / error.partial.total) * 100) : 0;
+			throw new Error(`pdf download failed (${pct}% 已下载，下次打开会继续): ${error.message || error}`);
+		}
+		throw error;
+	}
+	return await fs.readFile(target);
 }
 
 async function handlePdf(ctx, url, res) {
