@@ -91,7 +91,8 @@ window.__ModuleLoader__.load({
 			downloading: '正在下载这一期…',
 			downloadSlow: '网络较慢，正在断点续传（关掉页面也不会丢进度）',
 			downloadRetry: '重新下载',
-			downloadWaiting: '等待下载完成…'
+			downloadWaiting: '等待下载完成…',
+			downloadStuck: '下载似乎停住了（网络不通或任务已失效），可以重新下载；已下载的部分会接着用。'
 		};
 		const en = {
 			panel: 'Journal Reader',
@@ -168,7 +169,8 @@ window.__ModuleLoader__.load({
 			downloading: 'Downloading this issue…',
 			downloadSlow: 'The network is slow — resuming in chunks (progress is kept if you close the page)',
 			downloadRetry: 'Download again',
-			downloadWaiting: 'Waiting for the download to finish…'
+			downloadWaiting: 'Waiting for the download to finish…',
+			downloadStuck: 'The download seems stuck (network down or the task expired). You can retry — the downloaded part is kept.'
 		};
 
 		const CSS = [
@@ -1639,6 +1641,8 @@ window.__ModuleLoader__.load({
 			const [metaError, setMetaError] = useState(null);
 			// 后台下载进度（大体积期刊在慢网络下要下很久）。
 			const [downloadState, setDownloadState] = useState(null);
+			// 点「重新下载」时自增，触发加载流程重跑。
+			const [reloadToken, setReloadToken] = useState(0);
 			const [chapterIndex, setChapterIndex] = useState(0);
 			const [html, setHtml] = useState(null);
 			const [chapterLoading, setChapterLoading] = useState(false);
@@ -1841,6 +1845,8 @@ window.__ModuleLoader__.load({
 					startDownload().then((task) => {
 						if (!task || controller.signal.aborted) return;
 						setDownloadState(task);
+						let lastHave = -1;
+						let stagnantTicks = 0;
 						const poll = async () => {
 							if (controller.signal.aborted) return;
 							let next = null;
@@ -1849,8 +1855,17 @@ window.__ModuleLoader__.load({
 								if (res.ok) next = await res.json();
 							} catch {}
 							if (controller.signal.aborted) return;
-							if (next) setDownloadState(next);
-							if (next && (next.state === 'downloading' || next.state === 'partial')) {
+							if (next) {
+								// 进度停滞检测：连续多次拿到的字节数没变，
+								// 说明后台任务卡住了（僵尸任务/通道全挂），
+								// 界面不该无限转圈——给出提示与重试入口。
+								if (typeof next.have === 'number' && next.have === lastHave) stagnantTicks += 1;
+								else stagnantTicks = 0;
+								lastHave = typeof next.have === 'number' ? next.have : lastHave;
+								setDownloadState({ ...next, stagnant: stagnantTicks > 40 });
+							}
+							if (next && (next.state === 'downloading' || next.state === 'partial') && stagnantTicks <= 40) {
+								// partial 也继续轮询：服务端会自动续传补齐缺失的分块。
 								setTimeout(poll, 1500);
 								return;
 							}
@@ -1861,7 +1876,7 @@ window.__ModuleLoader__.load({
 					});
 				}
 				return () => controller.abort();
-			}, [path]);
+			}, [path, reloadToken]);
 
 			useEffect(() => {
 				if (!meta) return;
@@ -2302,12 +2317,13 @@ window.__ModuleLoader__.load({
 			);
 
 			// 还在下载这一期：给进度界面而不是空白页。
-			if (!meta && downloadState && (downloadState.state === 'downloading' || downloadState.state === 'partial')) {
+			if (!meta && downloadState && (downloadState.state === 'downloading' || downloadState.state === 'partial' || downloadState.stagnant)) {
 				// 百分比封顶 100：服务端进度偶尔会因续传计数偏差超过 100%。
 				const rawPct = downloadState.percent;
 				const pct = typeof rawPct === 'number' ? Math.min(100, Math.max(0, rawPct)) : null;
 				const haveMB = downloadState.have ? Math.round(downloadState.have / 1024 / 1024 * 10) / 10 : 0;
 				const totalMB = downloadState.total ? Math.round(downloadState.total / 1024 / 1024 * 10) / 10 : null;
+				const stuck = Boolean(downloadState.stagnant);
 				return h('div', { className: 'jr-shell' },
 					h('div', { className: 'jr-title' }, t('downloading')),
 					h('div', { className: 'jr-hint', style: { marginTop: 6 } },
@@ -2315,8 +2331,11 @@ window.__ModuleLoader__.load({
 					h('div', { className: 'jr-progress', style: { marginTop: 14 } },
 						h('div', { className: 'jr-progress-bar', style: { width: `${pct != null ? pct : 8}%` } })
 					),
-					h('div', { className: 'jr-hint', style: { marginTop: 10 } }, t('downloadSlow')),
-					h('div', { style: { marginTop: 12 } }, h('button', { className: 'jr-btn', onClick: onBack }, t('back')))
+					h('div', { className: 'jr-hint', style: { marginTop: 10 } }, stuck ? t('downloadStuck') : t('downloadSlow')),
+					h('div', { style: { marginTop: 12, display: 'flex', gap: 8 } },
+						h('button', { className: 'jr-btn', onClick: onBack }, t('back')),
+						stuck ? h('button', { className: 'jr-btn', onClick: () => { setDownloadState(null); setReloadToken((n) => n + 1); } }, t('downloadRetry')) : null
+					)
 				);
 			}
 

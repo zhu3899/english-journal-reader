@@ -1243,50 +1243,81 @@ async function handleDownload(ctx, url, res) {
 	}
 	const key = downloadTaskKey(issuePath);
 	const existing = downloadTasks.get(key);
-	if (existing && (existing.state === 'downloading' || existing.state === 'done')) {
+	// 只复用「真的还在跑」的任务：僵尸任务（进程重启后残留、或下载早已结束）
+	// 不能挡住重新下载，否则界面会一直停在下载进度条上。
+	const alive = existing && existing.state === 'downloading'
+		&& existing.startedAt && Date.now() - existing.startedAt < 30 * 60 * 1000;
+	if (alive) {
 		sendJson(res, 200, { path: issuePath, ...taskState(existing), started: false });
 		return;
 	}
 	const task = { state: 'downloading', have: 0, total: null, error: null, startedAt: Date.now() };
 	downloadTasks.set(key, task);
-	// 后台跑，不阻塞响应。
-	(async () => {
-		try {
-			let resolved = resolveIssuePath(issuePath);
-			if (!resolved) throw new Error('unknown magazine path');
-			const { source } = resolved;
-			if (!issuePathMap.has(resolved.logical)) {
-				try {
-					const treeData = await fetchIssueTree(undefined, source);
-					issuesFromTree(treeData, source);
-					resolved = resolveIssuePath(issuePath);
-				} catch {}
-			}
-			const rows = await cachedListing(resolved.candidates[0], false, undefined, source);
-			const epubFile = rows && rows.find((row) => row.type === 'file' && /\.epub$/i.test(row.name));
-			if (!epubFile) throw new Error('this issue has no epub file');
-			const candidates = bigFileCandidates(source, resolved.candidates[0], epubFile.name);
-			const target = path.join(cacheDir, `${issuePath.replace(/[^0-9a-z_.-]/gi, '_')}.epub`);
-			await downloadBigFile(candidates, target, (progress) => {
-				task.have = progress.have;
-				task.total = progress.total;
-			});
-			task.state = 'done';
-			task.have = task.total || task.have;
-			parsedCache.delete(issuePath);
-		} catch (error) {
-			task.state = 'error';
-			task.error = String(error.message || error);
-			// 部分下载也要保留进度，下次继续。
-			const partial = error && error.partial;
-			if (partial) {
-				task.have = partial.have;
-				task.total = partial.total;
-				task.state = 'partial';
+	startBackgroundDownload(ctx, issuePath, task);
+	sendJson(res, 200, { path: issuePath, ...taskState(task), started: true });
+}
+
+/**
+ * 后台下载一期（可被自动续传重复调用）。
+ * 失败但有进度时保留 .part，下次调用只补缺失的块。
+ */
+async function startBackgroundDownload(ctx, issuePath, task) {
+	const key = downloadTaskKey(issuePath);
+	try {
+		let resolved = resolveIssuePath(issuePath);
+		if (!resolved) throw new Error('unknown magazine path');
+		const { source } = resolved;
+		if (!issuePathMap.has(resolved.logical)) {
+			try {
+				const treeData = await fetchIssueTree(undefined, source);
+				issuesFromTree(treeData, source);
+				resolved = resolveIssuePath(issuePath);
+			} catch {}
+		}
+		// 期号目录名在仓库里五花八门，逐个候选试探（与 loadEpub 同一套逻辑），
+		// 否则会用不存在的候选路径去下载。
+		let rows = null;
+		let usedPath = null;
+		for (const candidate of resolved.candidates) {
+			try {
+				const listing = await cachedListing(candidate, false, undefined, source);
+				if (listing && listing.some((row) => row.type === 'file' && /\.epub$/i.test(row.name))) {
+					rows = listing;
+					usedPath = candidate;
+					break;
+				}
+			} catch {}
+		}
+		const epubFile = rows && rows.find((row) => row.type === 'file' && /\.epub$/i.test(row.name));
+		if (!epubFile) throw new Error('this issue has no epub file');
+		const candidates = bigFileCandidates(source, usedPath, epubFile.name);
+		const target = path.join(cacheDir, `${cacheFileBase(resolved.logical)}.epub`);
+		await downloadBigFile(candidates, target, (progress) => {
+			task.have = progress.have;
+			task.total = progress.total;
+		});
+		task.state = 'done';
+		task.have = task.total || task.have;
+		parsedCache.delete(issuePath);
+	} catch (error) {
+		task.state = 'error';
+		task.error = String(error.message || error);
+		// 部分下载也要保留进度，下次继续。
+		const partial = error && error.partial;
+		if (partial) {
+			task.have = partial.have;
+			task.total = partial.total;
+			task.state = 'partial';
+			// 自动续传：个别分块失败不该要用户重新打开页面才继续。
+			// 最多再试 5 轮，每轮只补缺失的块。
+			const rounds = Number(task.retryRounds || 0);
+			if (rounds < 5) {
+				task.retryRounds = rounds + 1;
+				task.state = 'downloading';
+				setTimeout(() => { downloadTasks.delete(key); startBackgroundDownload(ctx, issuePath, task); }, 1200);
 			}
 		}
-	})();
-	sendJson(res, 200, { path: issuePath, ...taskState(task), started: true });
+	}
 }
 
 async function ensureParsed(issuePath) {
@@ -1462,21 +1493,35 @@ async function handleChapter(ctx, url, res) {
 const BIG_CHUNK_SIZE = 1024 * 1024;
 const BIG_CONCURRENCY = 8;
 const BIG_CHUNK_ATTEMPTS = 3;
-const BIG_CHUNK_TIMEOUT_MS = 45000;
+// 单块超时：慢网络下 1MB 可能要 20~50 秒（实测并发下个别块超过 45 秒被
+// 中断），放宽到 90 秒，别让整份下载因为一个慢块失败。
+const BIG_CHUNK_TIMEOUT_MS = 90000;
 
-/** 某个仓库文件的可下载候选通道（按可靠度排序）。 */
+/**
+ * 某个仓库文件的可下载候选通道（按可靠度排序）。
+ *
+ * 只列真正返回二进制的通道：GitHub 的 api.github.com contents 接口在 Range
+ * 请求下返回的是 JSON 元数据（几百字节），写进文件就毁了，所以它只能用来
+ * 查目录，不能当下载通道。实测：
+ *   gh-proxy.com  → 206 + 精确字节数 + ZIP 头 ✓（最稳）
+ *   raw 原站      → 206 正确，但国内常被重置（时好时坏）
+ *   ghproxy.net   → 502/超时较多
+ */
 function bigFileCandidates(source, repoPath, fileName) {
 	const raw = rawUrl(source, repoPath, fileName);
-	const encodedPath = repoPath.split('/').map(encodeURIComponent).join('/');
-	const api = `https://api.github.com/repos/${source.owner}/${source.repo}/contents/${encodedPath}/${encodeURIComponent(fileName)}?ref=${source.branch}`;
 	return [
-		{ url: api, headers: { accept: 'application/vnd.github.raw' } },
+		{ url: `https://gh-proxy.com/${raw}`, headers: {} },
 		{ url: raw, headers: {} },
-		{ url: `https://gh-proxy.com/${raw}`, headers: {} }
+		{ url: `https://ghproxy.net/${raw}`, headers: {} }
 	];
 }
 
-/** 从一个通道取一段字节；失败抛错以便换通道。 */
+/**
+ * 从一个通道取一段字节；失败抛错以便换通道。
+ *
+ * 校验返回的是真二进制而不是 JSON：GitHub 的 api.github.com 在 Range 请求下
+ * 可能返回几百字节的 JSON 元数据（{"message": ...}），直接写入会把文件毁掉。
+ */
 async function fetchRangeFrom(candidate, start, end) {
 	const res = await fetch(candidate.url, {
 		headers: {
@@ -1486,9 +1531,18 @@ async function fetchRangeFrom(candidate, start, end) {
 		},
 		signal: AbortSignal.timeout(BIG_CHUNK_TIMEOUT_MS)
 	});
-	if (res.status === 206) return Buffer.from(await res.arrayBuffer());
-	if (res.ok) return Buffer.from(await res.arrayBuffer());
-	throw new Error(`HTTP ${res.status}`);
+	if (res.status !== 206 && !res.ok) throw new Error(`HTTP ${res.status}`);
+	const buf = Buffer.from(await res.arrayBuffer());
+	const expected = end - start + 1;
+	// 通道忽略了 Range 回了全量：交给调用方处理。
+	if (buf.length === expected) return buf;
+	if (buf.length > expected) return buf;
+	// 长度不对且不是全量：多半是 JSON 错误信息或网关页。
+	const head = buf.slice(0, 16).toString('latin1').trimStart();
+	if (head.startsWith('{') || head.startsWith('<')) {
+		throw new Error('channel returned metadata instead of file bytes');
+	}
+	throw new Error(`short chunk ${buf.length}/${expected}`);
 }
 
 /** 依次尝试各通道取一段字节。 */
@@ -1514,10 +1568,13 @@ async function probeTotalSize(candidates) {
 					range: 'bytes=0-0',
 					...(candidate.headers || {})
 				},
-				signal: AbortSignal.timeout(20000)
+				signal: AbortSignal.timeout(25000)
 			});
 			const cr = res.headers.get('content-range');
-			try { await res.arrayBuffer(); } catch {}
+			let buf = null;
+			try { buf = Buffer.from(await res.arrayBuffer()); } catch {}
+			// 通道返回 JSON/HTML 错误页时没有可信的 content-range。
+			if (buf && buf.length && (buf.slice(0, 1).toString() === '{' || buf.slice(0, 5).toString() === '<html')) continue;
 			if (cr) {
 				const m = /\/(\d+)\s*$/.exec(cr);
 				if (m) return Number(m[1]);
@@ -1549,6 +1606,21 @@ async function downloadBigFile(candidates, target, onProgress) {
 		}
 	} catch {}
 
+	// 自愈：只在「.part 文件根本不存在」时清空记录——那说明 .part 与记录
+	// 来自不同来源（换了下载器版本、或被外部清理），继续写只会得到
+	// 长度对但内容错的文件。
+	//
+	// 注意不要用「文件大小 < 已完成块理论字节数」当判据：并发写入时
+	// 文件长度可能还没追上最后一次写入（尤其是 truncate 之前残留的长度），
+	// 那样会误判为损坏 → 每次下到接近完成就被清零 → 永远循环。
+	if (doneChunks.size && total) {
+		const stat = await fs.stat(partPath).catch(() => null);
+		if (!stat) {
+			doneChunks.clear();
+			await fs.unlink(metaPath).catch(() => {});
+		}
+	}
+
 	if (total == null) {
 		total = await probeTotalSize(candidates);
 		if (total == null) {
@@ -1575,6 +1647,9 @@ async function downloadBigFile(candidates, target, onProgress) {
 	let handle = await fs.open(partPath, 'r+').catch(() => null);
 	if (!handle) handle = await fs.open(partPath, 'w+').catch(() => null);
 	if (!handle) throw new Error('cannot open partial file for writing');
+	// 预分配文件长度：在 'r+' 下向超出当前长度的位置写入并不可靠，
+	// 先 truncate 到目标长度，定位写就总是落在已分配的空间里。
+	await handle.truncate(total).catch(() => {});
 
 	let have = 0;
 	try {
@@ -1612,24 +1687,31 @@ async function downloadBigFile(candidates, target, onProgress) {
 
 		// 并发下载：块之间互不依赖，固定 worker 数。
 		let cursor = 0;
-		let failed = null;
+		const failedChunks = new Map();
 		const worker = async () => {
 			for (;;) {
-				if (failed) return;
 				const index = pending[cursor++];
 				if (index === undefined) return;
 				const start = index * BIG_CHUNK_SIZE;
 				const end = Math.min(start + BIG_CHUNK_SIZE, total) - 1;
 				let chunk = null;
+				let lastError = null;
 				for (let attempt = 1; attempt <= BIG_CHUNK_ATTEMPTS && !chunk; attempt++) {
 					try {
 						chunk = await fetchRangeWithFallback(candidates, start, end);
 					} catch (error) {
-						if (attempt >= BIG_CHUNK_ATTEMPTS) { failed = error; return; }
-						await new Promise((resolve) => setTimeout(resolve, 700 * attempt));
+						lastError = error;
+						if (attempt < BIG_CHUNK_ATTEMPTS) {
+							await new Promise((resolve) => setTimeout(resolve, 700 * attempt));
+						}
 					}
 				}
-				if (!chunk) return;
+				if (!chunk) {
+					// 单块失败不拖垮整份下载：记下来，继续下别的块。
+					// 收尾时若还有缺口就报错（进度已落盘，下次续传只补这些块）。
+					failedChunks.set(index, lastError || new Error('chunk failed'));
+					continue;
+				}
 				const expected = end - start + 1;
 				if (chunk.length !== expected) {
 					// 通道忽略 Range 回了全量：从第一块起重下。
@@ -1640,8 +1722,8 @@ async function downloadBigFile(candidates, target, onProgress) {
 						await fs.unlink(metaPath).catch(() => {});
 						return;
 					}
-					failed = new Error(`unexpected chunk size ${chunk.length} (want ${expected})`);
-					return;
+					failedChunks.set(index, new Error(`unexpected chunk size ${chunk.length} (want ${expected})`));
+					continue;
 				}
 				await handle.write(chunk, 0, chunk.length, start);
 				doneChunks.add(index);
@@ -1656,7 +1738,7 @@ async function downloadBigFile(candidates, target, onProgress) {
 		await Promise.all(workers);
 
 		await handle.close();
-		if (!failed && doneChunks.size >= chunkCount) {
+		if (!failedChunks.size && doneChunks.size >= chunkCount) {
 			// 完整性校验：epub 是 zip，头部必须是 PK。错位或损坏的缓存在这里被丢弃，
 			// 避免下一次读取时抛出难懂的 "zip end-of-central-directory not found"。
 			const valid = await verifyZipFile(partPath, total);
@@ -1674,14 +1756,27 @@ async function downloadBigFile(candidates, target, onProgress) {
 			await fs.unlink(metaPath).catch(() => {});
 			return { path: target, resumed: doneChunks.size < chunkCount };
 		}
-		// 没下完：保留 .part 与进度，下次接着下。
-		const error = new Error(failed ? (failed.message || 'download failed') : 'download incomplete');
-		error.partial = { have, total };
+		// 没下完：保留 .part 与进度，下次接着下（只补缺失的块）。
+		const missing = failedChunks.size || chunkCount - doneChunks.size;
+		const error = new Error(failedChunks.size
+			? `${failedChunks.size} 个分块下载失败（${String(failedChunks.values().next().value?.message || 'network error').slice(0, 80)}），下次打开会续传补齐`
+			: 'download incomplete');
+		error.partial = { have, total, missing };
 		throw error;
 	} catch (error) {
 		await handle.close().catch(() => {});
 		throw error;
 	}
+}
+
+/** 已完成块覆盖的字节总数（用于进度与自愈检查）。 */
+function bytesOfChunksTotal(indices, total, chunkSize) {
+	let sum = 0;
+	for (const i of indices) {
+		const start = i * chunkSize;
+		sum += Math.min(chunkSize, total - start);
+	}
+	return sum;
 }
 
 /**
@@ -2654,7 +2749,7 @@ async function handle(ctx, req, res) {
 export const inject = ['webServer'];
 
 // 导出 cogrev 数据管线函数，供本地集成测试使用；Host 只读 apply/inject/Config。
-export { loadCogrevData, cogrevNumbering, cogrevMagazine, cogrevIssueMeta, loadCogrevChapter, cogrevTranscriptHtml, cogrevDescHtml, googleTranslate, rawGithubFetch };
+export { loadCogrevData, cogrevNumbering, cogrevMagazine, cogrevIssueMeta, loadCogrevChapter, cogrevTranscriptHtml, cogrevDescHtml, googleTranslate, rawGithubFetch, downloadBigFile, bigFileCandidates, verifyZipFile };
 
 export function apply(ctx, config) {
 	LIBRARY_DIR = config && config.libraryDir && String(config.libraryDir).trim()
