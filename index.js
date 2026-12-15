@@ -697,6 +697,7 @@ async function rawGithubFetch(url, options = {}) {
 		`https://ghproxy.net/${url}`
 	];
 	let lastError = null;
+	let lastResponse = null;
 	for (const candidate of candidates) {
 		if (options.signal?.aborted) break;
 		try {
@@ -704,17 +705,25 @@ async function rawGithubFetch(url, options = {}) {
 				...options,
 				signal: options.signal || AbortSignal.timeout(RAW_MIRROR_TIMEOUT_MS)
 			});
-			// 4xx 是文件/权限层面的问题，镜像间内容一致，原样返回给调用方处理
-			// （有的调用点依赖 404 响应做「未发布」判定）；5xx 和网络错误才算
-			// 「这条通道坏了」，换下一条。
-			if (res.status < 500) return res;
-			lastError = new Error(`HTTP ${res.status}`);
+			// 404 是文件/权限层面的事实，镜像间内容一致，原样返回给调用方处理
+			// （有的调用点依赖 404 响应做「未发布」判定）。
+			if (res.ok || res.status === 404) return res;
+			// 403/429 是通道的频控或临时拒绝（GitHub raw 对 IP 限频、公共代理
+			// 免费额度都是这个形态），网络抖动下原站也会间歇性 403——这类和
+			// 5xx 一样换下一条通道，不把单次拒绝当最终答案。
+			if (res.status === 403 || res.status === 429 || res.status >= 500) {
+				lastResponse = res;
+				lastError = new Error(`HTTP ${res.status}`);
+				continue;
+			}
+			// 其余 4xx（401 等）按最终结果返回。
+			return res;
 		} catch (error) {
 			if (options.signal?.aborted) break;
 			lastError = error;
 		}
 	}
-	throw lastError || new Error('all raw mirrors failed');
+	return lastResponse || (() => { throw lastError || new Error('all raw mirrors failed'); })();
 }
 
 /**
