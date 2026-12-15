@@ -1577,9 +1577,19 @@ async function downloadBigFile(candidates, target, onProgress) {
 	try {
 		const stat = await fs.stat(partPath).catch(() => null);
 		if (stat) have = stat.size;
+		// 进度按「已完成块的字节数」算，而不是逐块累加：
+		// 续传时 have 已含旧块，再累加会把旧进度重复计入（进度会超过 100%）。
+		const bytesOfChunks = (indices) => {
+			let sum = 0;
+			for (const i of indices) {
+				const start = i * BIG_CHUNK_SIZE;
+				sum += Math.min(BIG_CHUNK_SIZE, total - start);
+			}
+			return sum;
+		};
 		const saveMeta = async () => {
 			await fs.writeFile(metaPath, JSON.stringify({
-				urlKey, total, chunks: [...doneChunks], have, at: Date.now()
+				urlKey, total, chunks: [...doneChunks], have: bytesOfChunks(doneChunks), at: Date.now()
 			})).catch(() => {});
 		};
 
@@ -1632,7 +1642,7 @@ async function downloadBigFile(candidates, target, onProgress) {
 				}
 				await handle.write(chunk, 0, chunk.length, start);
 				doneChunks.add(index);
-				have += chunk.length;
+				have = bytesOfChunks(doneChunks);
 				await saveMeta();
 				onProgress?.({ have, total });
 			}

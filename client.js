@@ -2303,7 +2303,9 @@ window.__ModuleLoader__.load({
 
 			// 还在下载这一期：给进度界面而不是空白页。
 			if (!meta && downloadState && (downloadState.state === 'downloading' || downloadState.state === 'partial')) {
-				const pct = downloadState.percent;
+				// 百分比封顶 100：服务端进度偶尔会因续传计数偏差超过 100%。
+				const rawPct = downloadState.percent;
+				const pct = typeof rawPct === 'number' ? Math.min(100, Math.max(0, rawPct)) : null;
 				const haveMB = downloadState.have ? Math.round(downloadState.have / 1024 / 1024 * 10) / 10 : 0;
 				const totalMB = downloadState.total ? Math.round(downloadState.total / 1024 / 1024 * 10) / 10 : null;
 				return h('div', { className: 'jr-shell' },
