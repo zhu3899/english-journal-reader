@@ -1483,6 +1483,8 @@ async function startBackgroundDownload(ctx, issuePath, task) {
 		if (!epubFile) throw new Error('this issue has no epub file');
 		const target = path.join(cacheDir, `${cacheFileBase(resolved.logical)}.epub`);
 		// 缓存已经就绪（之前读过或上一轮下载完成）：直接标记完成，绝不重复下载整本。
+		// 同时认领旧版本命名的缓存，兼容升级前已经缓存好的期号。
+		await adoptLegacyCache(target, resolved.logical, usedPath, 'epub').catch(() => {});
 		const cachedStat = await fs.stat(target).catch(() => null);
 		if (cachedStat && cachedStat.isFile() && cachedStat.size > 0 && await verifyZipFile(target)) {
 			task.have = cachedStat.size;
@@ -2071,6 +2073,68 @@ function cacheFileBase(logicalPath) {
 	return String(logicalPath || '').replace(/[^0-9a-z_.-]/gi, '_');
 }
 
+/**
+ * 旧版本缓存文件名的候选列表。
+ *
+ * 历史上缓存文件直接用「客户端传入的路径」替换分隔符命名：
+ *   01_economist/te_2026.12.12   → 01_economist_te_2026.12.12.epub
+ *   TM/2026/2026-12-07           → TM_2026_2026-12-07.epub
+ *   02_new_yorker/2026.12.14     → 02_new_yorker_2026.12.14.epub
+ * 后来统一成逻辑路径 <magKey>/<YYYY-MM-DD>。不做旧名迁移的话，已缓存过的期号
+ * 会因为新路径找不到文件而被当成「没缓存」重新下载。
+ */
+function legacyCacheNames(logicalPath, repoPath, ext) {
+	const names = new Set();
+	const logical = String(logicalPath || '');
+	const slash = logical.indexOf('/');
+	const magKey = slash >= 0 ? logical.slice(0, slash) : logical;
+	const date = slash >= 0 ? logical.slice(slash + 1) : '';
+	const add = (base) => {
+		const clean = String(base || '').replace(/[^0-9a-z_.-]/gi, '_');
+		if (clean) names.add(`${clean}.${ext}`);
+	};
+	if (repoPath) add(repoPath);
+	if (magKey && date) {
+		add(`${magKey}/${date}`);
+		add(`${magKey}/${date.replace(/-/g, '.')}`);
+	}
+	const rawBase = String(repoPath || '').split('/').filter(Boolean).pop();
+	if (rawBase) {
+		if (magKey) add(`${magKey}/${rawBase}`);
+		add(rawBase);
+	}
+	names.delete(`${cacheFileBase(logical)}.${ext}`);
+	return Array.from(names);
+}
+
+/**
+ * 发现旧命名的缓存时把它认领为规范名（优先 rename，失败则复制校验后删除旧文件）。
+ * 返回是否已有可用缓存。
+ */
+async function adoptLegacyCache(target, logicalPath, repoPath, ext) {
+	for (const name of legacyCacheNames(logicalPath, repoPath, ext)) {
+		const legacy = path.join(cacheDir, name);
+		try {
+			const stat = await fs.stat(legacy);
+			if (!stat.isFile() || stat.size === 0) continue;
+			if (ext === 'epub' && !(await verifyZipFile(legacy))) continue;
+			try {
+				await fs.rename(legacy, target);
+			} catch {
+				await fs.copyFile(legacy, target).catch(() => {});
+				const copied = await fs.stat(target).catch(() => null);
+				if (!copied || !copied.isFile() || copied.size !== stat.size) {
+					await fs.unlink(target).catch(() => {});
+					continue;
+				}
+				await fs.unlink(legacy).catch(() => {});
+			}
+			return true;
+		} catch {}
+	}
+	return false;
+}
+
 async function loadEpub(logicalPath, repoPath, fileName, source) {
 	await fs.mkdir(cacheDir, { recursive: true });
 	const target = path.join(cacheDir, `${cacheFileBase(logicalPath)}.epub`);
@@ -2081,6 +2145,8 @@ async function loadEpub(logicalPath, repoPath, fileName, source) {
 		if (stat.isFile() && stat.size > 0 && await verifyZipFile(target)) return await fs.readFile(target);
 		await fs.unlink(target).catch(() => {});
 	} catch {}
+	// 旧命名缓存：直接认领为规范缓存，不再重新下载整本。
+	if (await adoptLegacyCache(target, logicalPath, repoPath, 'epub')) return await fs.readFile(target);
 	const candidates = bigFileCandidates(source || SOURCES[0], repoPath, fileName);
 	try {
 		await downloadBigFile(candidates, target);
@@ -2103,6 +2169,7 @@ async function ensurePdfFile(logicalPath, repoPath, fileName, source) {
 		const stat = await fs.stat(target);
 		if (stat.isFile() && stat.size > 0) return target;
 	} catch {}
+	if (await adoptLegacyCache(target, logicalPath, repoPath, 'pdf')) return target;
 	const candidates = bigFileCandidates(source || SOURCES[0], repoPath, fileName);
 	try {
 		await downloadBigFile(candidates, target);
@@ -3079,7 +3146,7 @@ async function handle(ctx, req, res) {
 export const inject = ['webServer'];
 
 // 导出 cogrev 数据管线函数，供本地集成测试使用；Host 只读 apply/inject/Config。
-export { loadCogrevData, cogrevNumbering, cogrevMagazine, cogrevIssueMeta, loadCogrevChapter, cogrevTranscriptHtml, cogrevDescHtml, googleTranslate, rawGithubFetch, downloadBigFile, bigFileCandidates, verifyZipFile };
+export { loadCogrevData, cogrevNumbering, cogrevMagazine, cogrevIssueMeta, loadCogrevChapter, cogrevTranscriptHtml, cogrevDescHtml, googleTranslate, rawGithubFetch, downloadBigFile, bigFileCandidates, verifyZipFile, adoptLegacyCache, legacyCacheNames };
 
 export function apply(ctx, config) {
 	LIBRARY_DIR = config && config.libraryDir && String(config.libraryDir).trim()
