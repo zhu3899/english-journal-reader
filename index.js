@@ -353,7 +353,7 @@ function magForPath(issuePath) {
 async function saveToLibrary(issuePath) {
 	const resolved = resolveIssuePath(issuePath);
 	if (!resolved) throw new Error(`unknown magazine for path: ${issuePath}`);
-	const { mag, source, date, candidates } = resolved;
+	const { mag, source, date, candidates, logical } = resolved;
 	let epubFile = null;
 	let usedPath = null;
 	for (const candidate of candidates) {
@@ -364,7 +364,7 @@ async function saveToLibrary(issuePath) {
 		} catch {}
 	}
 	if (!epubFile) throw new Error('this issue has no epub file');
-	const buffer = await loadEpub(usedPath, epubFile.name, source);
+	const buffer = await loadEpub(logical, usedPath, epubFile.name, source);
 	const target = libraryPathFor(mag.title, date);
 	await fs.mkdir(path.dirname(target), { recursive: true });
 	await fs.writeFile(target, buffer);
@@ -1332,7 +1332,7 @@ async function ensureParsed(issuePath) {
 		if (/\.mobi$/i.test(row.name)) files.mobi = row.name;
 		if (/\.pdf$/i.test(row.name)) files.pdf = row.name;
 	}
-	const buffer = await loadEpub(usedPath, epubFile.name, source);
+	const buffer = await loadEpub(resolved.logical, usedPath, epubFile.name, source);
 	const parsed = parseEpub(buffer);
 	const meta = {
 		path: issuePath,
@@ -1570,7 +1570,10 @@ async function downloadBigFile(candidates, target, onProgress) {
 	}
 
 	const chunkCount = Math.ceil(total / BIG_CHUNK_SIZE);
-	const handle = await fs.open(partPath, 'a+').catch(() => null);
+	// 必须用 'r+' 而不是 'a+'：追加模式下 write 的 position 参数会被忽略，
+	// 数据一律堆到文件末尾——并发写的块因此全部错位，文件大小对但内容是乱的。
+	let handle = await fs.open(partPath, 'r+').catch(() => null);
+	if (!handle) handle = await fs.open(partPath, 'w+').catch(() => null);
 	if (!handle) throw new Error('cannot open partial file for writing');
 
 	let have = 0;
@@ -1654,6 +1657,16 @@ async function downloadBigFile(candidates, target, onProgress) {
 
 		await handle.close();
 		if (!failed && doneChunks.size >= chunkCount) {
+			// 完整性校验：epub 是 zip，头部必须是 PK。错位或损坏的缓存在这里被丢弃，
+			// 避免下一次读取时抛出难懂的 "zip end-of-central-directory not found"。
+			const valid = await verifyZipFile(partPath, total);
+			if (!valid) {
+				await fs.unlink(partPath).catch(() => {});
+				await fs.unlink(metaPath).catch(() => {});
+				const error = new Error('downloaded file failed the zip integrity check; it will be downloaded again');
+				error.partial = { have: 0, total };
+				throw error;
+			}
 			await fs.rename(partPath, target).catch(async () => {
 				await fs.copyFile(partPath, target);
 				await fs.unlink(partPath).catch(() => {});
@@ -1671,15 +1684,59 @@ async function downloadBigFile(candidates, target, onProgress) {
 	}
 }
 
-async function loadEpub(issuePath, fileName, source) {
+/**
+ * 校验一个文件是否是结构完整的 zip（epub 即 zip）。
+ * 只查两处签名：本地文件头 0x04034b50 与中央目录结束记录 0x06054b50。
+ */
+async function verifyZipFile(filePath, expectedSize) {
+	try {
+		const stat = await fs.stat(filePath);
+		if (!stat.isFile() || stat.size < 22) return false;
+		if (expectedSize && stat.size !== expectedSize) return false;
+		const handle = await fs.open(filePath, 'r');
+		try {
+			const head = Buffer.alloc(4);
+			await handle.read(head, 0, 4, 0);
+			if (head.readUInt32LE(0) !== 0x04034b50) return false;
+			// 从尾部找 EOCD 签名（最多回看 64KB，注释与尾部对齐）。
+			const tailSize = Math.min(stat.size, 65536);
+			const tail = Buffer.alloc(tailSize);
+			await handle.read(tail, 0, tailSize, stat.size - tailSize);
+			const eocdSig = 0x06054b50;
+			for (let i = tail.length - 22; i >= 0; i--) {
+				if (tail.readUInt32LE(i) === eocdSig) return true;
+			}
+			return false;
+		} finally {
+			await handle.close();
+		}
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * 缓存文件名（epub/pdf 共用）。
+ *
+ * 必须统一用「逻辑路径」`<刊物key>/<期号>`：仓库真实路径各源不同
+ * （05_wired/2026.12.02 与 06_time/2026-11-09），若下载与读取用不同的键，
+ * 就会各写各的文件——后台下载写好了，读取却找不到或读到别的残留。
+ */
+function cacheFileBase(logicalPath) {
+	return String(logicalPath || '').replace(/[^0-9a-z_.-]/gi, '_');
+}
+
+async function loadEpub(logicalPath, repoPath, fileName, source) {
 	await fs.mkdir(cacheDir, { recursive: true });
-	const safe = issuePath.replace(/[^0-9a-z_.-]/gi, '_');
-	const target = path.join(cacheDir, `${safe}.epub`);
+	const target = path.join(cacheDir, `${cacheFileBase(logicalPath)}.epub`);
 	try {
 		const stat = await fs.stat(target);
-		if (stat.isFile() && stat.size > 0) return await fs.readFile(target);
+		// 缓存存在但损坏（历史 bug 或写入中断）：删掉重下，别让读取时抛出
+		// 难懂的 zip 错误。
+		if (stat.isFile() && stat.size > 0 && await verifyZipFile(target)) return await fs.readFile(target);
+		await fs.unlink(target).catch(() => {});
 	} catch {}
-	const candidates = bigFileCandidates(source || SOURCES[0], issuePath, fileName);
+	const candidates = bigFileCandidates(source || SOURCES[0], repoPath, fileName);
 	try {
 		await downloadBigFile(candidates, target);
 	} catch (error) {
@@ -1693,15 +1750,14 @@ async function loadEpub(issuePath, fileName, source) {
 	return await fs.readFile(target);
 }
 
-async function loadPdf(issuePath, fileName, source) {
+async function loadPdf(logicalPath, repoPath, fileName, source) {
 	await fs.mkdir(cacheDir, { recursive: true });
-	const safe = issuePath.replace(/[^0-9a-z_.-]/gi, '_');
-	const target = path.join(cacheDir, `${safe}.pdf`);
+	const target = path.join(cacheDir, `${cacheFileBase(logicalPath)}.pdf`);
 	try {
 		const stat = await fs.stat(target);
 		if (stat.isFile() && stat.size > 0) return await fs.readFile(target);
 	} catch {}
-	const candidates = bigFileCandidates(source || SOURCES[0], issuePath, fileName);
+	const candidates = bigFileCandidates(source || SOURCES[0], repoPath, fileName);
 	try {
 		await downloadBigFile(candidates, target);
 	} catch (error) {
@@ -1722,7 +1778,7 @@ async function handlePdf(ctx, url, res) {
 		const pdfFile = entry.meta.files.pdf;
 		if (!pdfFile) return fail(res, 'this issue has no pdf file', 404);
 		const source = sourceById(entry.meta.source);
-		const buffer = await loadPdf(entry.meta.repoPath, pdfFile, source);
+		const buffer = await loadPdf(entry.meta.path, entry.meta.repoPath, pdfFile, source);
 		res.statusCode = 200;
 		res.setHeader('content-type', 'application/pdf');
 		res.setHeader('content-length', String(buffer.length));
