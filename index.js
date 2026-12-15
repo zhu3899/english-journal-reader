@@ -751,6 +751,7 @@ async function rawGithubFetch(url, options = {}) {
 	const candidates = [
 		url,
 		`https://gcore.jsdelivr.net/gh/${owner}/${repo}@${branch}/${filePath}`,
+		`https://gh-proxy.org/${url}`,
 		`https://gh-proxy.com/${url}`,
 		`https://ghproxy.net/${url}`
 	];
@@ -1716,7 +1717,17 @@ const BIG_CHUNK_TIMEOUT_MS = 90000;
  */
 function bigFileCandidates(source, repoPath, fileName) {
 	const raw = rawUrl(source, repoPath, fileName);
+	// jsDelivr 的 gh CDN 走大厂边缘节点，实测比公共反代快一个数量级，
+	// 但它对单文件有 20MB 硬上限（超限直接 403 "File size exceeded..."），
+	// 所以带 maxBytes 标记，仅在 total 已知且不超限时启用。
+	const jsdelivr = raw.replace(
+		/^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)\//,
+		'https://gcore.jsdelivr.net/gh/$1/$2@$3/'
+	);
 	return [
+		// 实测 gh-proxy.org 明显快于 gh-proxy.com（后者并发常被限到 50~100KB/s/连接）。
+		{ url: `https://gh-proxy.org/${raw}`, headers: {} },
+		...(jsdelivr !== raw ? [{ url: jsdelivr, headers: {}, maxBytes: 20 * 1000 * 1000 }] : []),
 		{ url: `https://gh-proxy.com/${raw}`, headers: {} },
 		{ url: raw, headers: {} },
 		{ url: `https://ghproxy.net/${raw}`, headers: {} }
@@ -1854,10 +1865,12 @@ async function runBigDownload(candidates, target, onProgress) {
 	}
 
 	if (total == null) {
-		total = await probeTotalSize(candidates);
+		// 探测/整包下载阶段先跳过有大小限制的 CDN 候选（超限只会 403 浪费时间）。
+		const probeCandidates = candidates.filter((c) => !c.maxBytes);
+		total = await probeTotalSize(probeCandidates);
 		if (total == null) {
 			// 拿不到总量就退回一次性下载（小文件可用）。
-			for (const candidate of candidates) {
+			for (const candidate of probeCandidates) {
 				try {
 					const res = await fetch(candidate.url, {
 						headers: { 'user-agent': 'dsh-journal-reader-plugin', ...(candidate.headers || {}) },
@@ -1876,6 +1889,8 @@ async function runBigDownload(candidates, target, onProgress) {
 	}
 
 	const chunkCount = Math.ceil(total / BIG_CHUNK_SIZE);
+	// 超过 20MB 时剔除 jsDelivr（否则每个分块都要先吃一次 403 再回落）。
+	const activeCandidates = candidates.filter((c) => !c.maxBytes || total <= c.maxBytes);
 	// 丢弃来自旧文件/旧元数据的非法块号，避免算出负数或越界进度。
 	for (const c of Array.from(doneChunks)) {
 		if (!Number.isInteger(c) || c < 0 || c >= chunkCount) doneChunks.delete(c);
@@ -1943,7 +1958,7 @@ async function runBigDownload(candidates, target, onProgress) {
 				for (let attempt = 1; attempt <= BIG_CHUNK_ATTEMPTS && !chunk; attempt++) {
 					if (canceled) return;
 					try {
-						chunk = await fetchRangeWithFallback(candidates, start, end);
+						chunk = await fetchRangeWithFallback(activeCandidates, start, end);
 					} catch (error) {
 						lastError = error;
 						if (attempt < BIG_CHUNK_ATTEMPTS) {
