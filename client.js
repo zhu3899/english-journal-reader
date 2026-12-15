@@ -82,7 +82,16 @@ window.__ModuleLoader__.load({
 			official: '原文页面',
 			deepRead: '中文精读',
 			transcript: '英文文稿',
-			officialBrief: '官方简介（英文）'
+			officialBrief: '官方简介（英文）',
+			pendingShort: '未发布',
+			cogrevPendingBanner: '上游站点尚未发布本期的{chapters}，发布后刷新本页即可看到。',
+			cogrevFallbackTo: '已先为你打开「{chapter}」。',
+			cogrevPendingHint: '这一章上游还没有发布，可以先读其他已上线的章节，或者稍后回来刷新。',
+			cogrevListSep: '、',
+			downloading: '正在下载这一期…',
+			downloadSlow: '网络较慢，正在断点续传（关掉页面也不会丢进度）',
+			downloadRetry: '重新下载',
+			downloadWaiting: '等待下载完成…'
 		};
 		const en = {
 			panel: 'Journal Reader',
@@ -150,7 +159,16 @@ window.__ModuleLoader__.load({
 			official: 'Episode page',
 			deepRead: 'Deep read',
 			transcript: 'Transcript (EN)',
-			officialBrief: 'Official brief (EN)'
+			officialBrief: 'Official brief (EN)',
+			pendingShort: 'Pending',
+			cogrevPendingBanner: 'Upstream has not published the {chapters} for this episode yet. Refresh this page once it is available.',
+			cogrevFallbackTo: 'Opened “{chapter}” for now.',
+			cogrevPendingHint: 'This chapter is not available upstream yet. Try another published chapter, or refresh again later.',
+			cogrevListSep: ', ',
+			downloading: 'Downloading this issue…',
+			downloadSlow: 'The network is slow — resuming in chunks (progress is kept if you close the page)',
+			downloadRetry: 'Download again',
+			downloadWaiting: 'Waiting for the download to finish…'
 		};
 
 		const CSS = [
@@ -196,6 +214,8 @@ window.__ModuleLoader__.load({
 			'.jr-link{color:var(--dsw-alias-label-secondary);font-size:12px;text-decoration:none}',
 			'.jr-link:hover{color:var(--dsw-alias-label-primary);text-decoration:underline}',
 			'.jr-empty{padding:14px 8px;font-size:13px;color:var(--dsw-alias-label-secondary)}',
+			'.jr-notice{margin:0 0 18px;padding:10px 12px;border-radius:8px;border-left:3px solid var(--dsw-alias-brand-primary);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;font-size:13px;line-height:1.65}',
+			'.jr-toc-pending{font-size:11px;font-weight:400;opacity:.75;margin-left:4px}',
 			'.jr-month{display:flex;align-items:center;gap:8px;width:100%;text-align:left;border:0;background:none;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;font-weight:600;padding:9px 8px 4px;cursor:pointer;letter-spacing:.2px}',
 			'.jr-month:hover{background:var(--dsw-alias-bg-layer-2)}',
 			'.jr-month-chevron{color:var(--dsw-alias-label-secondary);font-size:11px;width:10px;flex:none}',
@@ -291,7 +311,10 @@ window.__ModuleLoader__.load({
 			'.jr-audio-bar{display:flex;align-items:center;gap:10px;flex:none;padding:8px 14px;border-bottom:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}',
 			'.jr-audio-bar audio{flex:1;min-width:0;height:36px}',
 			'.jr-audio-label{font-size:12px;color:var(--dsw-alias-label-secondary);white-space:nowrap}',
-			'.jr-issue-title{display:block;font-size:12px;opacity:.72;margin-top:2px;text-align:left;line-height:1.35;white-space:normal}'
+			'.jr-issue-title{display:block;font-size:12px;opacity:.72;margin-top:2px;text-align:left;line-height:1.35;white-space:normal}',
+			// —— 下载进度（大体积期刊在慢网络下分块续传）——
+			'.jr-progress{height:6px;border-radius:3px;background:var(--dsw-alias-bg-layer-2);overflow:hidden}',
+			'.jr-progress-bar{height:100%;border-radius:3px;background:var(--dsw-alias-brand-primary);transition:width .3s ease}'
 		].join('\n');
 
 		function insertStyles(css) {
@@ -349,7 +372,14 @@ window.__ModuleLoader__.load({
 		async function getJson(url, signal) {
 			const res = await fetch(url, { signal });
 			const data = await res.json().catch(() => ({}));
-			if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+			if (!res.ok) {
+				const error = new Error(data.error || `HTTP ${res.status}`);
+				// 保留 Host 给出的结构化原因：例如上游还没发布某一章（COGREV_NOT_PUBLISHED）。
+				error.code = data.code || null;
+				error.status = res.status;
+				error.resource = data.resource || null;
+				throw error;
+			}
 			return data;
 		}
 
@@ -1607,10 +1637,20 @@ window.__ModuleLoader__.load({
 		function ReaderView({ path, t, explainReady, onBack, initialChat, initialChatOpen, initialDual }) {
 			const [meta, setMeta] = useState(null);
 			const [metaError, setMetaError] = useState(null);
+			// 后台下载进度（大体积期刊在慢网络下要下很久）。
+			const [downloadState, setDownloadState] = useState(null);
 			const [chapterIndex, setChapterIndex] = useState(0);
 			const [html, setHtml] = useState(null);
 			const [chapterLoading, setChapterLoading] = useState(false);
 			const [chapterError, setChapterError] = useState(null);
+			// 播客精读：上游还没发布的章节（按 href 记）。它们不是错误，只是尚未上线。
+			const [pendingChapters, setPendingChapters] = useState({});
+			// 首次打开一期时自动跳过未发布的章节，找到第一篇可读的；用户手动点目录后不再自动跳。
+			const autoFallbackRef = useRef(true);
+			// 这次自动导航是否已经跳过过未发布的章节：跳过后的落点不写入阅读进度，
+			// 以免上游日后补发了正文，读者回来却被记忆带到了官方简介。
+			const skippedRef = useRef(false);
+			const [fellBack, setFellBack] = useState(false);
 			const [tocOpen, setTocOpen] = useState(true);
 			const [popup, setPopup] = useState(null);
 			const contentRef = useRef(null);
@@ -1772,7 +1812,16 @@ window.__ModuleLoader__.load({
 			useEffect(() => {
 				const controller = new AbortController();
 				setMeta(null); setMetaError(null); setHtml(null); setPopup(null);
-				getJson(`/jr/api/issue?path=${encodeURIComponent(path)}`, controller.signal)
+				autoFallbackRef.current = true;
+				skippedRef.current = false;
+				setPendingChapters({});
+				setFellBack(false);
+				setChapterError(null);
+				setDownloadState(null);
+
+				// 大体积期刊在慢网络下要下很久：先取元信息，若服务端说「还在下载」
+				// 就转成下载进度界面并轮询，下载完成后再取正文。
+				const loadMeta = () => getJson(`/jr/api/issue?path=${encodeURIComponent(path)}`, controller.signal)
 					.then((data) => {
 						setMeta(data);
 						const progress = readJson(PROGRESS_KEY, {});
@@ -1780,6 +1829,37 @@ window.__ModuleLoader__.load({
 						setChapterIndex(Number.isInteger(saved) && saved >= 0 && saved < data.chapters.length ? saved : 0);
 					})
 					.catch((err) => { if (!controller.signal.aborted) setMetaError(String(err.message || err)); });
+
+				const startDownload = () => fetch(`/jr/api/download?path=${encodeURIComponent(path)}`, {
+					method: 'POST', signal: controller.signal
+				}).then((res) => (res.ok ? res.json() : null)).catch(() => null);
+
+				loadMeta();
+				// 期刊的 issue 接口不区分「未下载」——这里直接并行启动后台下载，
+				// 由进度状态驱动界面；已缓存的期刊会在下一轮轮询时立刻就绪。
+				if (!path.startsWith('08_cogrev/')) {
+					startDownload().then((task) => {
+						if (!task || controller.signal.aborted) return;
+						setDownloadState(task);
+						const poll = async () => {
+							if (controller.signal.aborted) return;
+							let next = null;
+							try {
+								const res = await fetch(`/jr/api/download?path=${encodeURIComponent(path)}`, { signal: controller.signal });
+								if (res.ok) next = await res.json();
+							} catch {}
+							if (controller.signal.aborted) return;
+							if (next) setDownloadState(next);
+							if (next && (next.state === 'downloading' || next.state === 'partial')) {
+								setTimeout(poll, 1500);
+								return;
+							}
+							// 下载结束（或出错）后重新取元信息。
+							loadMeta();
+						};
+						setTimeout(poll, 1200);
+					});
+				}
 				return () => controller.abort();
 			}, [path]);
 
@@ -1803,11 +1883,56 @@ window.__ModuleLoader__.load({
 				abortRef.current = controller;
 				setChapterLoading(true); setChapterError(null);
 				getJson(`/jr/api/chapter?path=${encodeURIComponent(path)}&index=${chapterIndex}`, controller.signal)
-					.then((data) => { setHtml(data.html); setChapterLoading(false); })
-					.catch((err) => { if (!controller.signal.aborted) { setChapterError(String(err.message || err)); setChapterLoading(false); } });
-				const progress = readJson(PROGRESS_KEY, {});
-				progress[path] = chapterIndex;
-				writeJson(PROGRESS_KEY, progress);
+					.then((data) => {
+						const recordProgress = !(autoFallbackRef.current && skippedRef.current);
+						autoFallbackRef.current = false;
+						skippedRef.current = false;
+						setHtml(data.html);
+						setChapterLoading(false);
+						// 上游补发了这一章：去掉「未发布」标记。
+						setPendingChapters((cur) => {
+							if (!cur[chapter.href]) return cur;
+							const next = { ...cur };
+							delete next[chapter.href];
+							return next;
+						});
+						// 正常打开（含自动打开的第一章）与用户手动切换照常记忆进度。
+						if (recordProgress) {
+							const progress = readJson(PROGRESS_KEY, {});
+							progress[path] = chapterIndex;
+							writeJson(PROGRESS_KEY, progress);
+						}
+					})
+					.catch((err) => {
+						if (controller.signal.aborted) return;
+						if (err.code === 'COGREV_NOT_PUBLISHED') {
+							// 上游先发布节目元数据、后补精读正文和英文文稿。缺章时不再把
+							// 整个板块摔成 HTTP 404：标出未发布，并自动落到下一篇已上线的章节。
+							const href = chapter.href;
+							setPendingChapters((cur) => (cur[href] ? cur : { ...cur, [href]: true }));
+							if (autoFallbackRef.current) {
+								// 优先跳到后面最近的一篇；后面没有可读的了再回头找前面的
+								// （例如阅读进度记在尚未发布的「英文文稿」上，应退回官方简介）。
+								const list = meta.chapters || [];
+								const readable = (item) => item.href !== href && !pendingChapters[item.href];
+								const next = list.find((item) => item.index > chapter.index && readable(item))
+									|| list.slice().reverse().find((item) => item.index < chapter.index && readable(item));
+								if (next) {
+									skippedRef.current = true;
+									setHtml(null);
+									setChapterLoading(false);
+									setFellBack(true);
+									setChapterIndex(next.index);
+									return;
+								}
+							}
+							setHtml(null);
+							setChapterLoading(false);
+							return;
+						}
+						setChapterError(String(err.message || err));
+						setChapterLoading(false);
+					});
 				return () => controller.abort();
 			}, [meta, chapterIndex, path]);
 
@@ -2176,11 +2301,42 @@ window.__ModuleLoader__.load({
 				h('div', { style: { marginTop: 12 } }, h('button', { className: 'jr-btn', onClick: onBack }, t('back')))
 			);
 
+			// 还在下载这一期：给进度界面而不是空白页。
+			if (!meta && downloadState && (downloadState.state === 'downloading' || downloadState.state === 'partial')) {
+				const pct = downloadState.percent;
+				const haveMB = downloadState.have ? Math.round(downloadState.have / 1024 / 1024 * 10) / 10 : 0;
+				const totalMB = downloadState.total ? Math.round(downloadState.total / 1024 / 1024 * 10) / 10 : null;
+				return h('div', { className: 'jr-shell' },
+					h('div', { className: 'jr-title' }, t('downloading')),
+					h('div', { className: 'jr-hint', style: { marginTop: 6 } },
+						pct != null ? `${pct}% · ${haveMB}MB / ${totalMB}MB` : (haveMB ? `${haveMB}MB` : '')),
+					h('div', { className: 'jr-progress', style: { marginTop: 14 } },
+						h('div', { className: 'jr-progress-bar', style: { width: `${pct != null ? pct : 8}%` } })
+					),
+					h('div', { className: 'jr-hint', style: { marginTop: 10 } }, t('downloadSlow')),
+					h('div', { style: { marginTop: 12 } }, h('button', { className: 'jr-btn', onClick: onBack }, t('back')))
+				);
+			}
+
 			const chapters = meta ? meta.chapters : [];
 			const issueTitle = meta ? (meta.title || meta.date) : t('opening');
 			// 播客单集当前章是否为英文文稿章——只有它有可对照的英文正文。
 			const enChapter = Boolean(meta && meta.cogrev && meta.chapters[chapterIndex]
 				&& String(meta.chapters[chapterIndex].href || '').startsWith('tr/'));
+			const chapterLabel = (chapter) => (meta && meta.cogrev
+				? (chapter.index === 0
+					? t('deepRead')
+					: String(chapter.href || '').startsWith('tr/') ? t('transcript') : t('officialBrief'))
+				: (chapter.title || chapterTitleFallback(null, chapter.index, t)));
+			const pendingList = meta && meta.cogrev ? chapters.filter((chapter) => pendingChapters[chapter.href]) : [];
+			const currentPending = Boolean(chapters[chapterIndex] && pendingChapters[chapters[chapterIndex].href]);
+			const pendingNotice = pendingList.length
+				? t('cogrevPendingBanner').replace('{chapters}', pendingList.map(chapterLabel).join(t('cogrevListSep')))
+					+ (currentPending ? ' ' + t('cogrevPendingHint')
+						: fellBack && !chapterLoading && chapters[chapterIndex]
+						? ' ' + t('cogrevFallbackTo').replace('{chapter}', chapterLabel(chapters[chapterIndex]))
+						: '')
+				: null;
 
 			return h('div', { className: 'jr-reader' },
 				h('div', { className: 'jr-topbar' },
@@ -2262,19 +2418,17 @@ window.__ModuleLoader__.load({
 				) : h('div', { className: 'jr-body' },
 					tocOpen && chapters.length ? h('nav', { className: 'jr-toc' },
 						chapters.map((chapter) => {
-							const title = meta && meta.cogrev
-								? (chapter.index === 0
-									? t('deepRead')
-									: String(chapter.href || '').startsWith('tr/') ? t('transcript') : t('officialBrief'))
-								: (chapter.title || chapterTitleFallback(null, chapter.index, t));
+							const title = chapterLabel(chapter);
+							const pending = Boolean(meta && meta.cogrev && pendingChapters[chapter.href]);
 							return h('button', {
 								key: chapter.index,
 								className: 'jr-toc-item',
 								'data-active': chapterIndex === chapter.index || undefined,
+								'data-pending': pending || undefined,
 								'data-kind': chapter.kind === 'section' ? 'section' : 'article',
-								title,
-								onClick: () => setChapterIndex(chapter.index)
-							}, title);
+								title: pending ? `${title} · ${t('pendingShort')}` : title,
+								onClick: () => { setFellBack(false); setChapterIndex(chapter.index); }
+							}, title, pending ? h('span', { className: 'jr-toc-pending' }, t('pendingShort')) : null);
 						})
 					) : null,
 					h('div', { className: 'jr-article-wrap', onClick: onArticleClick },
@@ -2283,6 +2437,7 @@ window.__ModuleLoader__.load({
 							ref: contentRef,
 							style: { '--jr-font-size': `${settings.fontSize}px` }
 						},
+							pendingNotice && meta && meta.cogrev ? h('div', { className: 'jr-notice', role: 'status' }, pendingNotice) : null,
 							chapterLoading ? h('div', { className: 'jr-center' }, h('span', { className: 'jr-spin' }), t('loading')) : null,
 							chapterError ? h('div', { className: 'jr-error' }, chapterError) : null,
 							!chapterLoading && !chapterError && blocks.length ? blocks.map((block, index) => block.type === 'para'

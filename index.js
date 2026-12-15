@@ -1212,6 +1212,83 @@ async function handleMagIssues(ctx, url, res) {
 	}
 }
 
+// —— 后台下载任务 ——
+//
+// 大体积期刊在当前网络下要下十几分钟，不能让「打开这一期」的请求一直挂着
+// （浏览器会超时，界面也白屏）。这里把下载放后台跑，客户端轮询进度：
+//   POST /jr/api/download?path=…   启动/续传下载，立即返回
+//   GET  /jr/api/download?path=…   查询进度
+// 下载完成后 ensureParsed 就能命中缓存，正常打开。
+const downloadTasks = new Map();
+
+function downloadTaskKey(issuePath) {
+	return issuePath;
+}
+
+function taskState(task) {
+	return {
+		state: task.state,
+		have: task.have || 0,
+		total: task.total || null,
+		percent: task.total ? Math.round((task.have / task.total) * 100) : null,
+		error: task.error || null,
+		resumed: Boolean(task.resumed)
+	};
+}
+
+async function handleDownload(ctx, url, res) {
+	const issuePath = url.searchParams.get('path');
+	if (!issuePath || issuePath.includes('..') || !/^[0-9a-z_]+(?:\/[0-9a-z_.:-]+){1,3}$/i.test(issuePath)) {
+		return fail(res, 'invalid issue path', 400);
+	}
+	const key = downloadTaskKey(issuePath);
+	const existing = downloadTasks.get(key);
+	if (existing && (existing.state === 'downloading' || existing.state === 'done')) {
+		sendJson(res, 200, { path: issuePath, ...taskState(existing), started: false });
+		return;
+	}
+	const task = { state: 'downloading', have: 0, total: null, error: null, startedAt: Date.now() };
+	downloadTasks.set(key, task);
+	// 后台跑，不阻塞响应。
+	(async () => {
+		try {
+			let resolved = resolveIssuePath(issuePath);
+			if (!resolved) throw new Error('unknown magazine path');
+			const { source } = resolved;
+			if (!issuePathMap.has(resolved.logical)) {
+				try {
+					const treeData = await fetchIssueTree(undefined, source);
+					issuesFromTree(treeData, source);
+					resolved = resolveIssuePath(issuePath);
+				} catch {}
+			}
+			const rows = await cachedListing(resolved.candidates[0], false, undefined, source);
+			const epubFile = rows && rows.find((row) => row.type === 'file' && /\.epub$/i.test(row.name));
+			if (!epubFile) throw new Error('this issue has no epub file');
+			const url2 = rawUrl(source, resolved.candidates[0], epubFile.name);
+			const target = path.join(cacheDir, `${issuePath.replace(/[^0-9a-z_.-]/gi, '_')}.epub`);
+			await downloadBigFile(url2, target, (progress) => {
+				task.have = progress.have;
+				task.total = progress.total;
+			});
+			task.state = 'done';
+			task.have = task.total || task.have;
+			parsedCache.delete(issuePath);
+		} catch (error) {
+			task.state = 'error';
+			task.error = String(error.message || error);
+			// 部分下载也要保留进度，下次继续。
+			const partial = error && error.partial;
+			if (partial) {
+				task.have = partial.have;
+				task.total = partial.total;
+				task.state = 'partial';
+			}
+		}
+	})();
+	sendJson(res, 200, { path: issuePath, ...taskState(task), started: true });
+}
+
 async function ensureParsed(issuePath) {
 	let entry = parsedCache.get(issuePath);
 	if (entry) return entry;
@@ -2386,8 +2463,17 @@ async function handle(ctx, req, res) {
 			return await handleAsk(ctx, req, res);
 		}
 		if (route === '/state') return await handleState(ctx, req, res);
-		// /speech 是 POST 路由，必须排在下面那个「只允许 GET」的通用守卫之前，
-		// 否则 POST 会在到达它之前就被 405 拦下。
+		// /speech 与 /download 是 POST 路由，必须排在下面那个「只允许 GET」的
+		// 通用守卫之前，否则 POST 会在到达它们之前就被 405 拦下。
+		if (route === '/download') {
+			if (req.method !== 'POST' && req.method !== 'GET') {
+				res.statusCode = 405;
+				res.setHeader('allow', 'GET, POST');
+				res.end();
+				return;
+			}
+			return await handleDownload(ctx, url, res);
+		}
 		if (route === '/speech') {
 			if (req.method !== 'POST') {
 				res.statusCode = 405;
