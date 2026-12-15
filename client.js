@@ -360,15 +360,39 @@ window.__ModuleLoader__.load({
 			}).catch(() => { stateLoaded[key] = true; stateCache[key] = local; });
 			return local;
 		}
+		// 状态写放大：聊天流式输出时每个 token 都会触发状态保存，
+		// 这里按 key 合并 + 防抖，把连续的 POST /jr/api/state 压成一次；
+		// localStorage 仍然同步写（供本页刷新兜底），页面隐藏时立即冲刷。
+		const pendingStateWrites = new Map();
+		let stateWriteTimer = null;
+		function flushStateWrites(keepalive) {
+			if (stateWriteTimer) { clearTimeout(stateWriteTimer); stateWriteTimer = null; }
+			for (const [key, value] of Array.from(pendingStateWrites)) {
+				pendingStateWrites.delete(key);
+				const body = JSON.stringify({ key, value });
+				try {
+					if (keepalive && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function' && typeof Blob !== 'undefined') {
+						if (navigator.sendBeacon('/jr/api/state', new Blob([body], { type: 'application/json' }))) continue;
+					}
+					fetch('/jr/api/state', {
+						method: 'POST',
+						headers: { 'content-type': 'application/json' },
+						body,
+						keepalive: Boolean(keepalive)
+					}).catch(() => {});
+				} catch {}
+			}
+		}
+		function scheduleStateFlush(delay) {
+			if (stateWriteTimer) clearTimeout(stateWriteTimer);
+			stateWriteTimer = setTimeout(() => flushStateWrites(false), delay == null ? 350 : delay);
+		}
 		function writeJson(key, value) {
 			stateCache[key] = value;
 			stateLoaded[key] = true;
 			try { localStorage.setItem(key, JSON.stringify(value)); } catch {}
-			fetch('/jr/api/state', {
-				method: 'POST',
-				headers: { 'content-type': 'application/json' },
-				body: JSON.stringify({ key, value })
-			}).catch(() => {});
+			pendingStateWrites.set(key, value);
+			scheduleStateFlush();
 		}
 
 		async function getJson(url, signal) {
@@ -639,6 +663,7 @@ window.__ModuleLoader__.load({
 				this.segmentIndex = 0;
 				this.segmentBase = 0;      // 当前段在全局时间轴上的起点（秒）
 				this.synthPromises = new Map();
+				this.prefetchControllers = new Map();
 				this.playToken = 0;        // 每次 play() 自增，淘汰过期的异步结果
 				this.segmentSynthRate = 1; // 当前段合成时用的语速，用来算 playbackRate 补偿
 			}
@@ -696,7 +721,13 @@ window.__ModuleLoader__.load({
 					}
 				}
 				// 已经预取的那段是按旧语速合成的，语速变了就得丢掉重合成。
-				if (this.synthPromises.size) {
+				// 同时 abort 预取请求，否则旧请求继续占着连接，并和新预取并发重复合成。
+				if (this.synthPromises.size || this.prefetchControllers.size) {
+					for (const [idx, controller] of Array.from(this.prefetchControllers)) {
+						if (idx === this.segmentIndex) continue; // 正在等待播放的当前段不打断
+						try { controller.abort(); } catch {}
+						this.prefetchControllers.delete(idx);
+					}
 					this.synthPromises.clear();
 					this.prefetchSegment(this.segmentIndex + 1);
 				}
@@ -749,8 +780,8 @@ window.__ModuleLoader__.load({
 			 * 请求一段音频。返回 { blob, timings } —— timings 是与 sentences 同序的
 			 * { offset, duration } 列表，offset 单位为秒（相对本段起点）。
 			 */
-			async synthesize(text, voice, rate) {
-				const controller = new AbortController();
+			async synthesize(text, voice, rate, externalController) {
+				const controller = externalController || new AbortController();
 				this.controllers.add(controller);
 				// 用「本次请求自己的 controller」判断取消，而不是共享标志：
 				// 共享标志在连续两次朗读时会串味——上一轮 abort 触发的拒绝，
@@ -855,10 +886,10 @@ window.__ModuleLoader__.load({
 			 * 合成一段，返回 { blob, timings, rate }；
 			 * timings 相对本段起点，rate 是这段实际使用的合成语速。
 			 */
-			async synthSegment(sentences) {
+			async synthSegment(sentences, controller) {
 				const text = sentences.map((s) => String(s.text || '').trim()).join(' ');
 				const rate = this.rate;
-				const result = await this.synthesize(text, this.resolveVoice(text), rate);
+				const result = await this.synthesize(text, this.resolveVoice(text), rate, controller);
 				return { ...result, rate };
 			}
 			/** 预取下一段，让播放到段尾时音频已经就绪。 */
@@ -867,7 +898,9 @@ window.__ModuleLoader__.load({
 				if (this.synthPromises.has(segmentIndex)) return;
 				const token = this.playToken;
 				const sentences = this.segments[segmentIndex];
-				const promise = this.synthSegment(sentences)
+				const controller = new AbortController();
+				this.prefetchControllers.set(segmentIndex, controller);
+				const promise = this.synthSegment(sentences, controller)
 					.then((result) => {
 						// 播放已经被换掉了，丢弃这次结果。
 						if (token !== this.playToken) return null;
@@ -877,6 +910,9 @@ window.__ModuleLoader__.load({
 					.catch((error) => {
 						if (token !== this.playToken) return null;
 						throw error;
+					})
+					.finally(() => {
+						if (this.prefetchControllers.get(segmentIndex) === controller) this.prefetchControllers.delete(segmentIndex);
 					});
 				this.synthPromises.set(segmentIndex, promise);
 			}
@@ -1025,6 +1061,17 @@ window.__ModuleLoader__.load({
 					return;
 				}
 				if (token !== this.playToken) return;
+				// 从段内某句起播（点击句子/上一句下一句跨段）：音频从段首开始播，
+				// 这里把播放位置跳到目标句的时间戳，否则会从本段第一句念起。
+				if (this.index >= firstIndex && this.index < firstIndex + sentences.length) {
+					const targetTiming = this.timings[this.index];
+					if (targetTiming) {
+						const seekTo = Math.max(0, targetTiming.offset - this.segmentBase);
+						try {
+							if (seekTo > 0.05 && (!Number.isFinite(audio.duration) || seekTo < audio.duration)) audio.currentTime = seekTo;
+						} catch {}
+					}
+				}
 				this.status = 'playing';
 				this.tick();
 				this.emit();
@@ -1119,16 +1166,21 @@ window.__ModuleLoader__.load({
 				const target = Math.max(0, Math.min(this.timings.length - 1, this.index + delta));
 				const timing = this.timings[target];
 				if (!timing) return;
-				// 跳到别的段时，当前段的时间轴基准会失效——重启所在段的播放。
+				// 跳到别的段时，当前段的时间轴基准会失效——先停掉正在播的旧段音频
+				// 与挂起请求，再重启目标段的播放（否则旧段会在合成新段期间继续响）。
 				const targetSegment = this.segmentIndexFor(target);
 				if (targetSegment !== this.segmentIndex) {
 					const token = this.playToken;
+					this.stopAudio();
 					this.segmentIndex = targetSegment;
 					this.segmentBase = 0;
 					for (let i = 0; i < target; i++) {
 						const t = this.timings[i];
 						if (t) this.segmentBase = Math.max(this.segmentBase, t.offset);
 					}
+					this.index = target;
+					this.status = 'loading';
+					this.emit();
 					this.playSegment(token, targetSegment);
 					return;
 				}
@@ -1155,9 +1207,13 @@ window.__ModuleLoader__.load({
 				}
 				this.controllers.clear();
 				this.synthPromises.clear();
+				this.prefetchControllers.clear();
 				this.releaseAudio();
 			}
 			stop() {
+				// 递增 token：stop 之后才拒绝的 audio.play()/合成回调会被识别为过期结果，
+				// 不会把已停止的播放器重新写成 error 状态。
+				this.playToken += 1;
 				this.stopAudio();
 				this.clearMarks();
 				this.status = 'idle';
@@ -1298,37 +1354,40 @@ window.__ModuleLoader__.load({
 			const [issueLists, setIssueLists] = useState({});
 			const [loadingKeys, setLoadingKeys] = useState(() => new Set());
 
+			// 展开状态与拉取分离：副作用不能写在 setState 更新器里（StrictMode 会重复执行）。
 			const toggle = useCallback((mag) => {
 				const key = mag.key;
+				const opening = !openKeys.has(key);
 				setOpenKeys((current) => {
 					const next = new Set(current);
 					if (next.has(key)) { next.delete(key); return next; }
 					next.add(key);
-					// 第一次展开时才去拉完整期号列表。
-					if (!issueLists[key] && !loadingKeys.has(key)) {
-						setLoadingKeys((cur) => new Set(cur).add(key));
-						fetch(`/jr/api/mag-issues?mag=${encodeURIComponent(key)}`)
-							.then((res) => {
-								if (!res.ok) throw new Error(`HTTP ${res.status}`);
-								return res.json();
-							})
-							.then((payload) => {
-								setIssueLists((cur) => ({ ...cur, [key]: payload.issues || [] }));
-							})
-							.catch(() => {
-								setIssueLists((cur) => ({ ...cur, [key]: [] }));
-							})
-							.finally(() => {
-								setLoadingKeys((cur) => {
-									const next = new Set(cur);
-									next.delete(key);
-									return next;
-								});
-							});
-					}
 					return next;
 				});
-			}, [issueLists, loadingKeys]);
+				if (!opening) return;
+				// 第一次展开时才去拉完整期号列表。
+				if (!issueLists[key] && !loadingKeys.has(key)) {
+					setLoadingKeys((cur) => new Set(cur).add(key));
+					fetch(`/jr/api/mag-issues?mag=${encodeURIComponent(key)}`)
+						.then((res) => {
+							if (!res.ok) throw new Error(`HTTP ${res.status}`);
+							return res.json();
+						})
+						.then((payload) => {
+							setIssueLists((cur) => ({ ...cur, [key]: payload.issues || [] }));
+						})
+						.catch(() => {
+							setIssueLists((cur) => ({ ...cur, [key]: [] }));
+						})
+						.finally(() => {
+							setLoadingKeys((cur) => {
+								const next = new Set(cur);
+								next.delete(key);
+								return next;
+							});
+						});
+				}
+			}, [openKeys, issueLists, loadingKeys]);
 
 			if (loading) return h('div', { className: 'jr-center' }, h('span', { className: 'jr-spin' }), t('loading'));
 			if (error) return h('div', { className: 'jr-shell' },
@@ -1670,6 +1729,8 @@ window.__ModuleLoader__.load({
 			const [transMap, setTransMap] = useState({});
 			const transAbortsRef = useRef(new Set());
 			const [chat, setChat] = useState(() => (initialChat && Array.isArray(initialChat.msgs) ? initialChat : null));
+			const chatRef = useRef(chat);
+			useEffect(() => { chatRef.current = chat; }, [chat]);
 			const [chatOpen, setChatOpen] = useState(() => Boolean(initialChatOpen));
 			const [chatWidth, setChatWidth] = useState(() => {
 				const prefs = readJson(SETTINGS_KEY, {});
@@ -2133,15 +2194,16 @@ window.__ModuleLoader__.load({
 			}, []);
 
 			const toggleTranslate = useCallback((index, text) => {
-				setTransMap((current) => {
-					const entry = current[index];
-					if (entry && entry.state === 'loading') return current;
-					if (entry && entry.state === 'error') return current; // 错误态：落到下面的重试
-					if (entry && entry.state === 'done') return { ...current, [index]: { state: 'hidden' } };
-					return current;
-				});
+				const entry = transMap[index];
+				if (entry && entry.state === 'loading') return;
+				if (entry && entry.state === 'done') {
+					// 已显示译文：只收起，不再调用 translateBlock（缓存命中会立刻把它重新显示）。
+					setTransMap((current) => ({ ...current, [index]: { state: 'hidden' } }));
+					return;
+				}
+				// hidden / error / 尚无记录：走 translateBlock（错误态即重试）。
 				translateBlock(index, text);
-			}, [translateBlock]);
+			}, [transMap, translateBlock]);
 
 			useEffect(() => {
 				if (!dual || !html || chapterLoading) return;
@@ -2174,47 +2236,48 @@ window.__ModuleLoader__.load({
 			const sendChat = useCallback((rawText) => {
 				const clean = (rawText || '').trim();
 				if (!clean) return;
-				setChat((current) => {
-					const base = current || { msgs: [], busy: false };
-					if (base.busy) return base;
-					const history = [...base.msgs.filter((m) => !m.streaming), { role: 'user', text: clean }];
-					const controller = new AbortController();
-					chatAbortRef.current = controller;
-					(async () => {
-						try {
-							const res = await fetch('/jr/api/ask', {
-								method: 'POST',
-								headers: { 'content-type': 'application/json' },
-								body: JSON.stringify({
-									// Keep only the recent turns: old exchanges fade out so long
-									// sessions never hit the server's message cap.
-									messages: history.slice(-10).map((m) => ({ role: m.role, content: m.text })),
-									context: chatContext
-								}),
-								signal: controller.signal
-							});
-							if (!res.ok) {
-								const data = await res.json().catch(() => ({}));
-								throw new Error(data.error || `HTTP ${res.status}`);
-							}
-							const final = await streamFrames(res,
-								(acc) => {
-									setChat((c) => c && ({ ...c, msgs: c.msgs.map((m, i) => (i === c.msgs.length - 1 && m.role === 'assistant' ? { ...m, text: acc } : m)) }));
-								},
-								(reasoning) => {
-									// 思考过程单独累积，界面显示「正在思考…」而不是空白等待。
-									setChat((c) => c && ({ ...c, msgs: c.msgs.map((m, i) => (i === c.msgs.length - 1 && m.role === 'assistant' ? { ...m, reasoning } : m)) }));
-								});
-							setChat((c) => c && ({ ...c, busy: false, msgs: c.msgs.map((m, i) => (i === c.msgs.length - 1 && m.role === 'assistant' ? { role: 'assistant', text: final } : m)) }));
-						} catch (err) {
-							if (controller.signal.aborted) return;
-							setChat((c) => c && ({ ...c, busy: false, msgs: c.msgs.map((m, i) => (i === c.msgs.length - 1 && m.role === 'assistant' ? { role: 'assistant', text: `⚠ ${String(err.message || err)}` } : m)) }));
-						} finally {
-							chatAbortRef.current = null;
+				const base = chatRef.current || { msgs: [], busy: false };
+				if (base.busy) return;
+				const history = [...base.msgs.filter((m) => !m.streaming), { role: 'user', text: clean }];
+				const controller = new AbortController();
+				chatAbortRef.current = controller;
+				const nextChat = { msgs: [...history, { role: 'assistant', text: '', streaming: true }], busy: true };
+				// 先同步更新 ref：同一帧内的第二次发送会立即看到 busy，不会重复请求。
+				chatRef.current = nextChat;
+				setChat(nextChat);
+				(async () => {
+					try {
+						const res = await fetch('/jr/api/ask', {
+							method: 'POST',
+							headers: { 'content-type': 'application/json' },
+							body: JSON.stringify({
+								// Keep only the recent turns: old exchanges fade out so long
+								// sessions never hit the server's message cap.
+								messages: history.slice(-10).map((m) => ({ role: m.role, content: m.text })),
+								context: chatContext
+							}),
+							signal: controller.signal
+						});
+						if (!res.ok) {
+							const data = await res.json().catch(() => ({}));
+							throw new Error(data.error || `HTTP ${res.status}`);
 						}
-					})();
-					return { msgs: [...history, { role: 'assistant', text: '', streaming: true }], busy: true };
-				});
+						const final = await streamFrames(res,
+							(acc) => {
+								setChat((c) => c && ({ ...c, msgs: c.msgs.map((m, i) => (i === c.msgs.length - 1 && m.role === 'assistant' ? { ...m, text: acc } : m)) }));
+							},
+							(reasoning) => {
+								// 思考过程单独累积，界面显示「正在思考…」而不是空白等待。
+								setChat((c) => c && ({ ...c, msgs: c.msgs.map((m, i) => (i === c.msgs.length - 1 && m.role === 'assistant' ? { ...m, reasoning } : m)) }));
+							});
+						setChat((c) => c && ({ ...c, busy: false, msgs: c.msgs.map((m, i) => (i === c.msgs.length - 1 && m.role === 'assistant' ? { role: 'assistant', text: final } : m)) }));
+					} catch (err) {
+						if (controller.signal.aborted) return;
+						setChat((c) => c && ({ ...c, busy: false, msgs: c.msgs.map((m, i) => (i === c.msgs.length - 1 && m.role === 'assistant' ? { role: 'assistant', text: `⚠ ${String(err.message || err)}` } : m)) }));
+					} finally {
+						chatAbortRef.current = null;
+					}
+				})();
 			}, [chatContext]);
 
 			const openChatWithText = useCallback((text, isWord) => {
@@ -2230,16 +2293,20 @@ window.__ModuleLoader__.load({
 			const onArticleClick = (event) => {
 				const target = event.target;
 				if (!target || typeof target.closest !== 'function') return;
+				// 链接优先：开启朗读后正文文本被包进 .jr-sentence，若先判句子，
+				// 句子里的 <a> 会被抢走点击而无法跳转。
+				const anchorEl = target.closest('a');
+				const inAnchor = Boolean(anchorEl && contentRef.current && contentRef.current.contains(anchorEl));
 				// 点击句子标记：从这句开始朗读整章。
-				const sentenceEl = target.closest('.jr-sentence');
+				const sentenceEl = !inAnchor ? target.closest('.jr-sentence') : null;
 				if (sentenceEl && contentRef.current && contentRef.current.contains(sentenceEl)) {
 					event.preventDefault();
 					setPopup(null);
 					speakFromSentence(sentenceEl);
 					return;
 				}
-				const anchor = target.closest('a');
-				if (!anchor || !contentRef.current || !contentRef.current.contains(anchor)) return;
+				const anchor = anchorEl;
+				if (!inAnchor || !anchor) return;
 				const raw = anchor.getAttribute('href') || '';
 				event.preventDefault();
 				if (!raw) return;
@@ -2533,13 +2600,15 @@ window.__ModuleLoader__.load({
 								: null,
 							m.text ? h('div', { dangerouslySetInnerHTML: { __html: renderMarkdown(m.text) } }) : null
 						))),
-				h('form', { className: 'jr-chat-input', onSubmit: (e) => { e.preventDefault(); const el = chatInputRef.current; if (!el) return; const v = el.value; el.value = ''; onSend(v); } },
+				h('form', { className: 'jr-chat-input', onSubmit: (e) => { e.preventDefault(); if (chat.busy) return; const el = chatInputRef.current; if (!el) return; const v = el.value; if (!String(v || '').trim()) return; el.value = ''; onSend(v); } },
 					h('textarea', {
 						ref: chatInputRef, rows: 2, placeholder: t('chatPlaceholder'),
 						onKeyDown: (e) => {
 							if (e.key === 'Enter' && !e.shiftKey) {
-								e.preventDefault();
+								if (chat.busy) return; // 回答中按 Enter 不清空输入框，避免输入被静默丢弃
 								const v = e.target.value;
+								if (!String(v || '').trim()) { e.preventDefault(); return; }
+								e.preventDefault();
 								e.target.value = '';
 								onSend(v);
 							}
@@ -2636,6 +2705,18 @@ window.__ModuleLoader__.load({
 				if (!session || !session.dual) return false;
 				return Boolean(session.reader && session.dualPath === session.reader.path);
 			});
+
+			// 防抖中的状态写入必须在页面隐藏/关闭前冲刷，否则最后一批进度/对话会丢。
+			useEffect(() => {
+				const flush = () => flushStateWrites(true);
+				window.addEventListener('pagehide', flush);
+				window.addEventListener('beforeunload', flush);
+				return () => {
+					window.removeEventListener('pagehide', flush);
+					window.removeEventListener('beforeunload', flush);
+					flushStateWrites(true);
+				};
+			}, []);
 
 			const loadShelf = useCallback(async (refresh) => {
 				// 先用本地缓存渲染，界面立刻出内容；再后台拉新数据覆盖。
