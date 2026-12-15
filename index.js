@@ -17,6 +17,11 @@ import path from 'node:path';
 import os from 'node:os';
 import zlib from 'node:zlib';
 import { Readable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+
+// 模块目录（fileURLToPath 会做 UTF-8 解码；URL.pathname 在用户名/路径含空格或中文时会
+// 留下 %20 之类的转义，导致 existsSync / spawn 找不到 speech.py 与 Python）。
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 // —— LLM 调用队列 ——
 //
@@ -300,7 +305,7 @@ const cacheDir = path.join(os.tmpdir(), 'dsh-journal-reader');
 function resolveProfileDir() {
 	const candidates = [];
 	if (process.env.DSH_PROFILE_DIR) candidates.push(process.env.DSH_PROFILE_DIR);
-	let dir = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+	let dir = MODULE_DIR;
 	for (let i = 0; i < 6; i++) {
 		const parent = path.dirname(dir);
 		if (path.basename(dir) === 'node_modules' || parent === dir) {
@@ -323,12 +328,14 @@ const stateFile = path.join(cacheDir, 'journal-reader-state.json');
 const profileStateFile = path.join(resolveProfileDir(), 'journal-reader-state.json');
 function initStateFile() {
 	// One-time migration: if an older version left state in the profile location, carry it over.
+	// 注意 fs 是 node:fs/promises，没有 existsSync/copyFileSync；必须用 fsSync。
 	try {
-		if (!fs.existsSync(stateFile) && fs.existsSync(profileStateFile)) {
-			fs.copyFileSync(profileStateFile, stateFile);
+		if (!fsSync.existsSync(stateFile) && fsSync.existsSync(profileStateFile)) {
+			fsSync.copyFileSync(profileStateFile, stateFile);
 		}
 	} catch {}
 }
+try { fsSync.mkdirSync(cacheDir, { recursive: true }); } catch {}
 initStateFile();
 let lastWriteError = null;
 const MODEL_INFO_CACHE_MS = 10 * 60 * 1000;
@@ -371,7 +378,8 @@ async function saveToLibrary(issuePath) {
 	return target;
 }
 
-async function handleRead(ctx, url, res) {
+async function handleRead(ctx, url, req, res) {
+	if (isCrossSiteRequest(req)) return fail(res, 'cross-site request blocked', 403);
 	const issuePath = url.searchParams.get('path');
 	if (!issuePath || issuePath.includes('..') || !/^[0-9a-z_]+(?:\/[0-9a-z_.:-]+){1,3}$/i.test(issuePath)) return fail(res, 'invalid issue path', 400);
 	if (issuePath.startsWith(`${COGREV_MAG_KEY}/`)) return fail(res, 'podcast episodes have no epub to save', 400);
@@ -396,7 +404,16 @@ function readState() {
 
 function writeState(state) {
 	try {
-		fsSync.writeFileSync(stateFile, JSON.stringify(state, null, 2));
+		const body = JSON.stringify(state, null, 2);
+		const tmp = `${stateFile}.tmp`;
+		try {
+			fsSync.writeFileSync(tmp, body);
+			fsSync.renameSync(tmp, stateFile);
+		} catch {
+			// rename 在某些文件系统上可能失败，退回直接覆盖写。
+			try { fsSync.unlinkSync(tmp); } catch {}
+			fsSync.writeFileSync(stateFile, body);
+		}
 		return true;
 	} catch (error) {
 		lastWriteError = String((error && error.code) || (error && error.message) || error);
@@ -412,11 +429,18 @@ function mergeState(key, value) {
 	if (stateWriteTimer) clearTimeout(stateWriteTimer);
 	// Write immediately; the debounce only re-writes the SAME snapshot (never a fresh readState,
 	// which would clobber concurrent writes from another fiber generation with stale data).
-	writeState(state);
+	const ok = writeState(state);
 	stateWriteTimer = setTimeout(() => writeState(state), 400);
+	return ok;
+}
+
+function isCrossSiteRequest(req) {
+	const site = String((req.headers && req.headers['sec-fetch-site']) || '').toLowerCase();
+	return Boolean(site) && site !== 'same-origin' && site !== 'none';
 }
 
 async function handleState(ctx, req, res) {
+	if (isCrossSiteRequest(req)) return fail(res, 'cross-site request blocked', 403);
 	if (req.method === 'GET') {
 		const url = new URL(String(req.url), 'http://localhost');
 		const key = url.searchParams.get('key') || '';
@@ -437,9 +461,9 @@ async function handleState(ctx, req, res) {
 		if (body.value === undefined || body.value === null) {
 			const state = readState();
 			delete state[key];
-			writeState(state);
+			if (!writeState(state)) return fail(res, `state write failed: ${lastWriteError || 'unknown'}`, 500);
 		} else {
-			mergeState(key, body.value);
+			if (!mergeState(key, body.value)) return fail(res, `state write failed: ${lastWriteError || 'unknown'}`, 500);
 		}
 		sendJson(res, 200, { ok: true });
 		return;
@@ -461,6 +485,19 @@ function fail(res, message, status = 500, extra) {
 }
 
 const GH_RETRY_STATUS = new Set([502, 503, 504]);
+
+/** 可被 AbortSignal 打断的等待：正常结束会移除 abort 监听，避免监听器累积泄漏。 */
+function waitWithSignal(ms, signal) {
+	return new Promise((resolve, reject) => {
+		if (signal?.aborted) { reject(new Error('aborted')); return; }
+		const onAbort = () => { clearTimeout(timer); reject(new Error('aborted')); };
+		const timer = setTimeout(() => {
+			signal?.removeEventListener('abort', onAbort);
+			resolve();
+		}, ms);
+		signal?.addEventListener('abort', onAbort, { once: true });
+	});
+}
 
 /**
  * Whole-repo tree in ONE request (recursive): every magazine/issue directory at once.
@@ -556,10 +593,7 @@ async function fetchIssueTree(signal, source) {
 		}
 		if (res.status === 403) throw new Error(rateLimitMessage(headers.authorization));
 		if (GH_RETRY_STATUS.has(res.status) && attempt < 2) {
-			await new Promise((resolve, reject) => {
-				const timer = setTimeout(resolve, 1200 * (attempt + 1));
-				signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('aborted')); }, { once: true });
-			});
+			await waitWithSignal(1200 * (attempt + 1), signal);
 			continue;
 		}
 		throw new Error(`GitHub API HTTP ${res.status}`);
@@ -643,10 +677,7 @@ async function ghContents(query, signal, source) {
 		if (res.status === 304 && cached) return { data: cached.data, etag: cached.etag };
 		if (res.status === 403) throw new Error(rateLimitMessage(token));
 		if (GH_RETRY_STATUS.has(res.status) && attempt < 2) {
-			await new Promise((resolve, reject) => {
-				const timer = setTimeout(resolve, 1200 * (attempt + 1));
-				signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('aborted')); }, { once: true });
-			});
+			await waitWithSignal(1200 * (attempt + 1), signal);
 			continue;
 		}
 		throw new Error(`GitHub API HTTP ${res.status}`);
@@ -658,7 +689,8 @@ async function cachedListing(dirPath, force, signal, source) {
 	if (!force && hit && Date.now() - hit.at < LISTING_TTL_MS) return hit.data;
 	const pending = inflight.get(dirPath);
 	if (pending && !force) return pending;
-	const task = (async () => {
+	let task;
+	task = (async () => {
 		try {
 			// Persisted cache (survives restarts): fall back to it when quota is exhausted.
 			const state = readState();
@@ -685,7 +717,8 @@ async function cachedListing(dirPath, force, signal, source) {
 			}
 			throw error;
 		} finally {
-			inflight.delete(dirPath);
+			// 强制刷新会覆盖 inflight 条目；旧任务收尾时不能把新任务删掉。
+			if (inflight.get(dirPath) === task) inflight.delete(dirPath);
 		}
 	})();
 	inflight.set(dirPath, task);
@@ -1274,6 +1307,11 @@ async function handleIssues(ctx, url, res) {
 			if (!entry || !entry.data) return [];
 			try { return issuesFromTree(entry.data, source); } catch { return []; }
 		});
+		// 播客源不在 tree 缓存里，同样用磁盘缓存兜底，别让整本刊物消失。
+		try {
+			const cogrev = cogrevMagazineFromDisk();
+			if (cogrev) magazines.push({ ...cogrev, error: staleNote(error) });
+		} catch {}
 		if (magazines.length) {
 			const llm = ctx.get('llm');
 			sendJson(res, 200, {
@@ -1371,15 +1409,26 @@ function taskState(task) {
 	};
 }
 
-async function handleDownload(ctx, url, res) {
+async function handleDownload(ctx, url, req, res) {
+	if (isCrossSiteRequest(req)) return fail(res, 'cross-site request blocked', 403);
 	const issuePath = url.searchParams.get('path');
 	if (!issuePath || issuePath.includes('..') || !/^[0-9a-z_]+(?:\/[0-9a-z_.:-]+){1,3}$/i.test(issuePath)) {
 		return fail(res, 'invalid issue path', 400);
 	}
 	const key = downloadTaskKey(issuePath);
 	const existing = downloadTasks.get(key);
-	// 只复用「真的还在跑」的任务：僵尸任务（进程重启后残留、或下载早已结束）
-	// 不能挡住重新下载，否则界面会一直停在下载进度条上。
+	// GET 只查询进度，绝不启动/重启下载：客户端会定时轮询，若完成或失败后
+	// GET 也新建任务，就会「下完→轮询→再下」死循环并反复重写同一文件。
+	if (req.method === 'GET') {
+		if (!existing) {
+			sendJson(res, 200, { path: issuePath, state: 'idle', have: 0, total: null, percent: null, error: null, resumed: false });
+			return;
+		}
+		sendJson(res, 200, { path: issuePath, ...taskState(existing) });
+		return;
+	}
+	// POST 启动/续传下载。只复用「真的还在跑」的任务：僵尸任务（进程重启后残留、
+	// 或下载早已结束）不能挡住重新下载，否则界面会一直停在下载进度条上。
 	const alive = existing && existing.state === 'downloading'
 		&& existing.startedAt && Date.now() - existing.startedAt < 30 * 60 * 1000;
 	if (alive) {
@@ -1388,6 +1437,13 @@ async function handleDownload(ctx, url, res) {
 	}
 	const task = { state: 'downloading', have: 0, total: null, error: null, startedAt: Date.now() };
 	downloadTasks.set(key, task);
+	// 完成/失败的任务不再无限保留；每个键只留最新任务。
+	if (downloadTasks.size > 64) {
+		for (const [taskKey, old] of downloadTasks) {
+			if (downloadTasks.size <= 64) break;
+			if (taskKey !== key && old.state !== 'downloading') downloadTasks.delete(taskKey);
+		}
+	}
 	startBackgroundDownload(ctx, issuePath, task);
 	sendJson(res, 200, { path: issuePath, ...taskState(task), started: true });
 }
@@ -1425,8 +1481,16 @@ async function startBackgroundDownload(ctx, issuePath, task) {
 		}
 		const epubFile = rows && rows.find((row) => row.type === 'file' && /\.epub$/i.test(row.name));
 		if (!epubFile) throw new Error('this issue has no epub file');
-		const candidates = bigFileCandidates(source, usedPath, epubFile.name);
 		const target = path.join(cacheDir, `${cacheFileBase(resolved.logical)}.epub`);
+		// 缓存已经就绪（之前读过或上一轮下载完成）：直接标记完成，绝不重复下载整本。
+		const cachedStat = await fs.stat(target).catch(() => null);
+		if (cachedStat && cachedStat.isFile() && cachedStat.size > 0 && await verifyZipFile(target)) {
+			task.have = cachedStat.size;
+			task.total = cachedStat.size;
+			task.state = 'done';
+			return;
+		}
+		const candidates = bigFileCandidates(source, usedPath, epubFile.name);
 		await downloadBigFile(candidates, target, (progress) => {
 			task.have = progress.have;
 			task.total = progress.total;
@@ -1516,6 +1580,8 @@ async function ensureParsed(issuePath) {
 		chapters: parsed.chapters
 	};
 	entry = { meta, read: parsed.read, readBuffer: parsed.readBuffer };
+	// 每条目持有整本 epub 的 Buffer 与解包闭包：限制在最近若干期，避免浏览多期后内存持续上涨。
+	if (parsedCache.size >= 6 && !parsedCache.has(issuePath)) parsedCache.delete(parsedCache.keys().next().value);
 	parsedCache.set(issuePath, entry);
 	return entry;
 }
@@ -1548,6 +1614,9 @@ async function handleAsset(ctx, url, res) {
 		res.setHeader('content-type', contentType);
 		res.setHeader('content-length', String(buffer.length));
 		res.setHeader('cache-control', 'private, max-age=86400');
+		res.setHeader('x-content-type-options', 'nosniff');
+		// SVG 可能内嵌脚本：作为独立文档打开时禁止执行任何脚本/外部资源。
+		if (ext === 'svg') res.setHeader('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'");
 		res.end(buffer);
 	} catch (error) {
 		fail(res, error.message || error, error.status || 404);
@@ -1575,7 +1644,8 @@ async function handleIssue(ctx, url, res) {
 
 async function handleChapter(ctx, url, res) {
 	const issuePath = url.searchParams.get('path');
-	const index = Number(url.searchParams.get('index'));
+	const rawIndex = url.searchParams.get('index');
+	const index = rawIndex === null || rawIndex === '' ? NaN : Number(rawIndex);
 	if (!issuePath || !Number.isInteger(index) || index < 0) return fail(res, 'invalid chapter request', 400);
 	if (issuePath.startsWith(`${COGREV_MAG_KEY}/`)) {
 		try {
@@ -1723,9 +1793,34 @@ async function probeTotalSize(candidates) {
 
 /**
  * 并发分块下载一个大文件到磁盘，支持断点续传。
+ * 同一个 target 的并发调用共享同一次下载（单飞）：后台任务、/issue、/read
+ * 可能同时请求同一本 epub，各写各的 .part / .part.json 会互相截断与错位。
  * 返回 { path, resumed }。
  */
-async function downloadBigFile(candidates, target, onProgress) {
+const bigFileDownloads = new Map();
+
+function downloadBigFile(candidates, target, onProgress) {
+	const key = path.resolve(String(target));
+	const existing = bigFileDownloads.get(key);
+	if (existing) {
+		if (onProgress) existing.listeners.add(onProgress);
+		return existing.promise;
+	}
+	const listeners = new Set();
+	if (onProgress) listeners.add(onProgress);
+	const entry = { listeners, promise: null };
+	entry.promise = runBigDownload(candidates, target, (progress) => {
+		for (const listener of Array.from(listeners)) {
+			try { listener(progress); } catch {}
+		}
+	}).finally(() => {
+		if (bigFileDownloads.get(key) === entry) bigFileDownloads.delete(key);
+	});
+	bigFileDownloads.set(key, entry);
+	return entry.promise;
+}
+
+async function runBigDownload(candidates, target, onProgress) {
 	await fs.mkdir(path.dirname(target), { recursive: true });
 	const partPath = `${target}.part`;
 	const metaPath = `${target}.part.json`;
@@ -1769,6 +1864,8 @@ async function downloadBigFile(candidates, target, onProgress) {
 					if (!res.ok) continue;
 					const buffer = Buffer.from(await res.arrayBuffer());
 					await fs.writeFile(target, buffer);
+					await fs.unlink(partPath).catch(() => {});
+					await fs.unlink(metaPath).catch(() => {});
 					return { path: target, resumed: false };
 				} catch {}
 			}
@@ -1777,6 +1874,10 @@ async function downloadBigFile(candidates, target, onProgress) {
 	}
 
 	const chunkCount = Math.ceil(total / BIG_CHUNK_SIZE);
+	// 丢弃来自旧文件/旧元数据的非法块号，避免算出负数或越界进度。
+	for (const c of Array.from(doneChunks)) {
+		if (!Number.isInteger(c) || c < 0 || c >= chunkCount) doneChunks.delete(c);
+	}
 	// 必须用 'r+' 而不是 'a+'：追加模式下 write 的 position 参数会被忽略，
 	// 数据一律堆到文件末尾——并发写的块因此全部错位，文件大小对但内容是乱的。
 	let handle = await fs.open(partPath, 'r+').catch(() => null);
@@ -1788,10 +1889,8 @@ async function downloadBigFile(candidates, target, onProgress) {
 
 	let have = 0;
 	try {
-		const stat = await fs.stat(partPath).catch(() => null);
-		if (stat) have = stat.size;
-		// 进度按「已完成块的字节数」算，而不是逐块累加：
-		// 续传时 have 已含旧块，再累加会把旧进度重复计入（进度会超过 100%）。
+		// 进度按「已完成块的字节数」算，而不是逐块累加，也不能用 stat.size：
+		// truncate(total) 之后文件大小恒等于 total，未完成任何块时会被当成 100%。
 		const bytesOfChunks = (indices) => {
 			let sum = 0;
 			for (const i of indices) {
@@ -1800,10 +1899,15 @@ async function downloadBigFile(candidates, target, onProgress) {
 			}
 			return sum;
 		};
-		const saveMeta = async () => {
-			await fs.writeFile(metaPath, JSON.stringify({
+		have = bytesOfChunks(doneChunks);
+		// 多个 worker 会并发推进度：元数据写入串行化，避免并发 writeFile 互相截断，
+		// 并用「执行时的最新集合」而不是调用时的旧快照，防止旧快照覆盖新进度。
+		let metaChain = Promise.resolve();
+		const saveMeta = () => {
+			metaChain = metaChain.then(() => fs.writeFile(metaPath, JSON.stringify({
 				urlKey, total, chunks: [...doneChunks], have: bytesOfChunks(doneChunks), at: Date.now()
-			})).catch(() => {});
+			})).catch(() => {}));
+			return metaChain;
 		};
 
 		const pending = [];
@@ -1822,9 +1926,12 @@ async function downloadBigFile(candidates, target, onProgress) {
 
 		// 并发下载：块之间互不依赖，固定 worker 数。
 		let cursor = 0;
+		let canceled = false;
+		let fullFile = null;
 		const failedChunks = new Map();
 		const worker = async () => {
 			for (;;) {
+				if (canceled) return;
 				const index = pending[cursor++];
 				if (index === undefined) return;
 				const start = index * BIG_CHUNK_SIZE;
@@ -1832,6 +1939,7 @@ async function downloadBigFile(candidates, target, onProgress) {
 				let chunk = null;
 				let lastError = null;
 				for (let attempt = 1; attempt <= BIG_CHUNK_ATTEMPTS && !chunk; attempt++) {
+					if (canceled) return;
 					try {
 						chunk = await fetchRangeWithFallback(candidates, start, end);
 					} catch (error) {
@@ -1841,6 +1949,7 @@ async function downloadBigFile(candidates, target, onProgress) {
 						}
 					}
 				}
+				if (canceled) return;
 				if (!chunk) {
 					// 单块失败不拖垮整份下载：记下来，继续下别的块。
 					// 收尾时若还有缺口就报错（进度已落盘，下次续传只补这些块）。
@@ -1849,12 +1958,12 @@ async function downloadBigFile(candidates, target, onProgress) {
 				}
 				const expected = end - start + 1;
 				if (chunk.length !== expected) {
-					// 通道忽略 Range 回了全量：从第一块起重下。
+					// 通道忽略 Range 回了全量：记下整份内容并通知所有 worker 停手，
+					// 等它们都退出后再关闭句柄、写 target —— 不能在 worker 里直接关句柄，
+					// 否则其他 worker 还在写会 EBADF，且收尾会误报 download incomplete。
 					if (chunk.length === total && index === 0) {
-						await handle.close();
-						await fs.writeFile(target, chunk);
-						await fs.unlink(partPath).catch(() => {});
-						await fs.unlink(metaPath).catch(() => {});
+						fullFile = chunk;
+						canceled = true;
 						return;
 					}
 					failedChunks.set(index, new Error(`unexpected chunk size ${chunk.length} (want ${expected})`));
@@ -1873,6 +1982,12 @@ async function downloadBigFile(candidates, target, onProgress) {
 		await Promise.all(workers);
 
 		await handle.close();
+		if (fullFile) {
+			await fs.writeFile(target, fullFile);
+			await fs.unlink(partPath).catch(() => {});
+			await fs.unlink(metaPath).catch(() => {});
+			return { path: target, resumed: false };
+		}
 		if (!failedChunks.size && doneChunks.size >= chunkCount) {
 			// 完整性校验：epub 是 zip，头部必须是 PK。错位或损坏的缓存在这里被丢弃，
 			// 避免下一次读取时抛出难懂的 "zip end-of-central-directory not found"。
@@ -1980,12 +2095,13 @@ async function loadEpub(logicalPath, repoPath, fileName, source) {
 	return await fs.readFile(target);
 }
 
-async function loadPdf(logicalPath, repoPath, fileName, source) {
+/** 确保 PDF 已缓存到磁盘并返回文件路径（不把整本读进内存）。 */
+async function ensurePdfFile(logicalPath, repoPath, fileName, source) {
 	await fs.mkdir(cacheDir, { recursive: true });
 	const target = path.join(cacheDir, `${cacheFileBase(logicalPath)}.pdf`);
 	try {
 		const stat = await fs.stat(target);
-		if (stat.isFile() && stat.size > 0) return await fs.readFile(target);
+		if (stat.isFile() && stat.size > 0) return target;
 	} catch {}
 	const candidates = bigFileCandidates(source || SOURCES[0], repoPath, fileName);
 	try {
@@ -1997,10 +2113,11 @@ async function loadPdf(logicalPath, repoPath, fileName, source) {
 		}
 		throw error;
 	}
-	return await fs.readFile(target);
+	return target;
 }
 
-async function handlePdf(ctx, url, res) {
+async function handlePdf(ctx, url, req, res) {
+	if (isCrossSiteRequest(req)) return fail(res, 'cross-site request blocked', 403);
 	const issuePath = url.searchParams.get('path');
 	if (!issuePath || issuePath.includes('..') || !/^[0-9a-z_]+(?:\/[0-9a-z_.:-]+){1,3}$/i.test(issuePath)) return fail(res, 'invalid issue path', 400);
 	try {
@@ -2008,14 +2125,60 @@ async function handlePdf(ctx, url, res) {
 		const pdfFile = entry.meta.files.pdf;
 		if (!pdfFile) return fail(res, 'this issue has no pdf file', 404);
 		const source = sourceById(entry.meta.source);
-		const buffer = await loadPdf(entry.meta.path, entry.meta.repoPath, pdfFile, source);
-		res.statusCode = 200;
+		const filePath = await ensurePdfFile(entry.meta.path, entry.meta.repoPath, pdfFile, source);
+		const stat = await fs.stat(filePath);
+		const total = stat.size;
 		res.setHeader('content-type', 'application/pdf');
-		res.setHeader('content-length', String(buffer.length));
+		res.setHeader('accept-ranges', 'bytes');
 		res.setHeader('cache-control', 'private, max-age=86400');
-		res.end(buffer);
+		let start = 0;
+		let end = total - 1;
+		let status = 200;
+		const range = req.headers && req.headers.range;
+		if (range) {
+			const m = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+			if (!m || (!m[1] && !m[2])) {
+				res.statusCode = 416;
+				res.setHeader('content-range', `bytes */${total}`);
+				res.end();
+				return;
+			}
+			if (!m[1]) {
+				// 后缀范围：bytes=-N 表示最后 N 字节。
+				const suffix = Number(m[2]);
+				if (!Number.isFinite(suffix) || suffix <= 0) {
+					res.statusCode = 416;
+					res.setHeader('content-range', `bytes */${total}`);
+					res.end();
+					return;
+				}
+				start = Math.max(0, total - suffix);
+			} else {
+				start = Number(m[1]);
+				end = m[2] ? Number(m[2]) : total - 1;
+			}
+			if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || start >= total) {
+				res.statusCode = 416;
+				res.setHeader('content-range', `bytes */${total}`);
+				res.end();
+				return;
+			}
+			end = Math.min(end, total - 1);
+			status = 206;
+			res.setHeader('content-range', `bytes ${start}-${end}/${total}`);
+		}
+		res.statusCode = status;
+		res.setHeader('content-length', String(end - start + 1));
+		if (req.method === 'HEAD' || total === 0) { res.end(); return; }
+		const stream = fsSync.createReadStream(filePath, { start, end });
+		stream.on('error', () => {
+			if (!res.headersSent) fail(res, 'pdf read failed', 500);
+			else res.destroy();
+		});
+		stream.pipe(res);
 	} catch (error) {
-		fail(res, error.message || error, 500);
+		if (!res.headersSent) fail(res, error.message || error, error.status || 500);
+		else if (!res.writableEnded) res.end();
 	}
 }
 
@@ -2352,6 +2515,10 @@ function sanitizeHtml(html, issuePath, chapterHref) {
 	out = out.replace(/<style[\s\S]*?<\/style\s*>/gi, '');
 	out = out.replace(/<head[\s\S]*?<\/head\s*>/gi, '');
 	out = out.replace(/<iframe[\s\S]*?<\/iframe\s*>/gi, '');
+	out = out.replace(/<noscript[\s\S]*?<\/noscript\s*>/gi, '');
+	// <meta http-equiv="refresh"> 与 <link rel=stylesheet/preload> 会把正文导去外部资源。
+	out = out.replace(/<meta\b[^>]*>/gi, '');
+	out = out.replace(/<link\b[^>]*>/gi, '');
 	out = out.replace(/<(object|embed|base|form|input|button|textarea)\b[\s\S]*?(?:<\/\1\s*>|\/?>)/gi, '');
 	// Rewrite epub-internal image references to the same-origin asset proxy route.
 	out = out.replace(/<img\b[^>]*>/gi, (tag) => {
@@ -2364,7 +2531,13 @@ function sanitizeHtml(html, issuePath, chapterHref) {
 		return tag.replace(/\bsrc\s*=\s*(?:"[^"]*"|'[^']*')/i, `src="${proxy}"`);
 	});
 	out = out.replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-	out = out.replace(/(href|src)\s*=\s*(["'])\s*javascript:[^"']*\2/gi, '$1="#"');
+	out = out.replace(/\s(?:srcdoc|formaction|action|poster)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+	// 链接属性禁止 javascript:/vbscript:/data: 协议；img 的 data:image 已在上面保留。
+	out = out.replace(/\b(href)\s*=\s*(["'])\s*(?:javascript|vbscript|data)\s*:[^"']*\2/gi, '$1="#"');
+	out = out.replace(/\b(src)\s*=\s*(["'])\s*(?:javascript|vbscript)\s*:[^"']*\2/gi, '$1="#"');
+	// 未加引号的协议属性同样拦截。
+	out = out.replace(/\s(href|src)\s*=\s*(?:javascript|vbscript|data)\s*:[^\s>]*/gi, '');
+	out = out.replace(/\b(href|src)\s*=\s*(["'])\s*javascript\s*:[^"']*\2/gi, '$1="#"');
 	// calibre escapes inline emphasis as entities (&lt;em&gt;…&lt;/em&gt;); restore the
 	// whitelisted formatting tags so titles and body text render as emphasis, not literal markup.
 	out = out.replace(/&lt;(\/?)(em|i|b|strong|cite|sup|sub)\s*&gt;/gi, '<$1$2>');
@@ -2576,11 +2749,10 @@ async function handleAsk(ctx, req, res) {
 // 进程不可用时返回 null，客户端会退回浏览器的 Web Speech API。
 const speechState = {
 	child: null,
-	stdin: null,
 	pending: new Map(),
-	buffer: '',
 	seq: 0,
-	failed: false,
+	failUntil: 0,       // 启动失败后的冷却截止时间，过期后允许重试
+	spawnPromise: null, // 单飞：并发请求共享同一次 spawn
 	scriptStamp: 0,     // speech.py 的 mtime，用来发现脚本改动并重启常驻进程
 };
 
@@ -2588,9 +2760,8 @@ function pythonCandidates() {
 	const list = [];
 	// DSH 自带的运行时（安装目录与用户目录各有一份）。
 	const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
-	const installRoot = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
 	list.push(path.join(home, 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python', 'python.exe'));
-	list.push(path.join(installRoot, 'runtime', 'primary-runtime', 'dependencies', 'python', 'python.exe'));
+	list.push(path.join(MODULE_DIR, 'runtime', 'primary-runtime', 'dependencies', 'python', 'python.exe'));
 	// PATH 上的 python。
 	list.push('python');
 	list.push('python3');
@@ -2606,26 +2777,34 @@ function resolvePython() {
 }
 
 function speechScriptPath() {
-	const dir = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
-	return path.join(dir, 'speech.py');
+	return path.join(MODULE_DIR, 'speech.py');
 }
 
-function emitFrame(frame) {
-	const child = speechState.child;
+function emitFrame(frame, child = speechState.child) {
 	if (!child || !child.stdin || child.stdin.destroyed) return;
 	try {
 		child.stdin.write(JSON.stringify(frame) + '\n');
 	} catch {}
 }
 
-function handleSpeechFrame(line) {
+/** 拒绝属于某个子进程的所有挂起请求；绝不触碰其他（新）进程的请求。 */
+function rejectPendingFor(child, error) {
+	for (const [key, entry] of Array.from(speechState.pending)) {
+		if (entry.owner !== child) continue;
+		speechState.pending.delete(key);
+		try { entry.reject(error); } catch {}
+	}
+}
+
+function handleSpeechFrame(line, child) {
 	let frame;
 	try { frame = JSON.parse(line); } catch { return; }
 	// speech.py 给每个响应带上请求 id：客户端会并发合成（当前段 + 预取下一段），
 	// 没有 id 就无法把响应分发给正确的请求。
 	const key = frame.id;
 	const entry = key ? speechState.pending.get(key) : null;
-	if (!entry) return;
+	// 已被替换的旧进程残留的帧直接丢弃，不能消费新进程的请求。
+	if (!entry || entry.owner !== child) return;
 	if (frame.type === 'error') {
 		speechState.pending.delete(key);
 		entry.reject(new Error(frame.message || 'edge tts error'));
@@ -2644,55 +2823,69 @@ function handleSpeechFrame(line) {
 }
 
 async function ensureSpeechProcess(ctx) {
-	if (speechState.failed) return null;
+	if (Date.now() < (speechState.failUntil || 0)) return null;
 	const script = speechScriptPath();
+	let stamp = 0;
+	try { stamp = fsSync.statSync(script).mtimeMs; } catch {}
 	// 常驻的 Python 进程会把启动时的脚本读进内存：改了 speech.py 之后，
 	// 老进程仍在跑旧代码。这里比对 mtime，发现变化就换掉它。
 	if (speechState.child && !speechState.child.killed) {
-		let stamp = 0;
-		try { stamp = fsSync.statSync(script).mtimeMs; } catch {}
-		if (stamp && speechState.scriptStamp && stamp !== speechState.scriptStamp) {
-			try { speechState.child.kill(); } catch {}
-			speechState.child = null;
-		} else {
-			return speechState.child;
-		}
-	}
-	const python = resolvePython();
-	if (!python || !existsSync(script)) { speechState.failed = true; return null; }
-	let stamp = 0;
-	try { stamp = fsSync.statSync(script).mtimeMs; } catch {}
-	const { spawn } = await import('node:child_process');
-	let child;
-	try {
-		child = spawn(python, [script], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-	} catch {
-		speechState.failed = true;
-		return null;
-	}
-	speechState.child = child;
-	speechState.scriptStamp = stamp;
-	speechState.buffer = '';
-	child.stdout.setEncoding('utf8');
-	child.stdout.on('data', (chunk) => {
-		speechState.buffer += chunk;
-		let index;
-		while ((index = speechState.buffer.indexOf('\n')) >= 0) {
-			const line = speechState.buffer.slice(0, index).trim();
-			speechState.buffer = speechState.buffer.slice(index + 1);
-			if (line) handleSpeechFrame(line);
-		}
-	});
-	child.on('error', () => { speechState.failed = true; speechState.child = null; });
-	child.on('exit', () => {
+		if (!stamp || !speechState.scriptStamp || stamp === speechState.scriptStamp) return speechState.child;
+		const old = speechState.child;
+		// 先摘掉登记再 kill：旧进程 exit 回调异步到达时不会误清新进程，
+		// 也不会拒绝（已属于旧进程的）请求之外的东西。
 		speechState.child = null;
-		for (const entry of speechState.pending.values()) {
-			try { entry.reject(new Error('edge tts process exited')); } catch {}
+		try { old.kill(); } catch {}
+	}
+	if (speechState.spawnPromise) return speechState.spawnPromise;
+	const python = resolvePython();
+	if (!python || !existsSync(script)) { speechState.failUntil = Date.now() + 30000; return null; }
+	const { spawn } = await import('node:child_process');
+	if (speechState.spawnPromise) return speechState.spawnPromise;
+	const spawning = (async () => {
+		let child;
+		try {
+			child = spawn(python, [script], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+		} catch {
+			speechState.failUntil = Date.now() + 30000;
+			return null;
 		}
-		speechState.pending.clear();
-	});
-	// 若 python 能启动但缺少 edge_tts，首个请求会收到 error 帧。
-	return child;
+		speechState.child = child;
+		speechState.scriptStamp = stamp;
+		// 每个子进程独立缓冲，不能再共用全局 buffer（交错帧会被拼成坏 JSON）。
+		let buffer = '';
+		child.stdout.setEncoding('utf8');
+		child.stdout.on('data', (chunk) => {
+			if (speechState.child !== child) return;
+			buffer += chunk;
+			let index;
+			while ((index = buffer.indexOf('\n')) >= 0) {
+				const line = buffer.slice(0, index).trim();
+				buffer = buffer.slice(index + 1);
+				if (line) handleSpeechFrame(line, child);
+			}
+		});
+		child.on('error', () => {
+			// 只有当前登记的进程才允许改全局状态；旧进程的迟到事件不影响新进程。
+			if (speechState.child === child) {
+				speechState.child = null;
+				speechState.failUntil = Date.now() + 30000;
+			}
+			rejectPendingFor(child, new Error('edge tts process error'));
+		});
+		child.on('exit', () => {
+			if (speechState.child === child) speechState.child = null;
+			rejectPendingFor(child, new Error('edge tts process exited'));
+		});
+		// 若 python 能启动但缺少 edge_tts，首个请求会收到 error 帧。
+		return child;
+	})();
+	speechState.spawnPromise = spawning;
+	try {
+		return await spawning;
+	} finally {
+		if (speechState.spawnPromise === spawning) speechState.spawnPromise = null;
+	}
 }
 
 async function requestSpeechFrame(request, onFrame, timeoutMs = 120000) {
@@ -2708,11 +2901,12 @@ async function requestSpeechFrame(request, onFrame, timeoutMs = 120000) {
 			reject(new Error('edge tts timeout'));
 		}, timeoutMs);
 		speechState.pending.set(key, {
+			owner: child,
 			onFrame,
 			resolve: (value) => { clearTimeout(timer); speechState.pending.delete(key); resolve(value); },
 			reject: (error) => { clearTimeout(timer); speechState.pending.delete(key); reject(error); }
 		});
-		emitFrame({ ...request, id });
+		emitFrame({ ...request, id }, child);
 	});
 }
 
@@ -2769,6 +2963,7 @@ async function handleDict(ctx, url, res) {
 }
 
 async function handleSpeech(ctx, req, res) {
+	if (isCrossSiteRequest(req)) return fail(res, 'cross-site request blocked', 403);
 	let body;
 	try {
 		body = JSON.parse(await readBody(req, 200000));
@@ -2846,7 +3041,7 @@ async function handle(ctx, req, res) {
 				res.end();
 				return;
 			}
-			return await handleDownload(ctx, url, res);
+			return await handleDownload(ctx, url, req, res);
 		}
 		if (route === '/speech') {
 			if (req.method !== 'POST') {
@@ -2867,8 +3062,8 @@ async function handle(ctx, req, res) {
 		if (route === '/mag-issues') return await handleMagIssues(ctx, url, res);
 		if (route === '/issue') return await handleIssue(ctx, url, res);
 		if (route === '/chapter') return await handleChapter(ctx, url, res);
-		if (route === '/read') return await handleRead(ctx, url, res);
-		if (route === '/pdf') return await handlePdf(ctx, url, res);
+		if (route === '/read') return await handleRead(ctx, url, req, res);
+		if (route === '/pdf') return await handlePdf(ctx, url, req, res);
 		if (route === '/asset') return await handleAsset(ctx, url, res);
 		if (route === '/audio') return await handleAudio(ctx, url, req, res);
 		if (route === '/explain') return await handleExplain(ctx, url, res, req);
