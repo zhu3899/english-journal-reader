@@ -486,6 +486,15 @@ function ghExe() {
 async function ghToken() {
 	if (Date.now() - ghTokenCache.at < 10 * 60 * 1000) return ghTokenCache.token;
 	ghTokenCache = { at: Date.now(), token: null };
+	// 先看环境变量：Electron 宿主里 spawn gh.exe 可能失败（PATH/权限），
+	// 而用户往往已经在 shell 里 export 过 token。
+	for (const key of ['GH_TOKEN', 'GITHUB_TOKEN']) {
+		const value = String(process.env[key] || '').trim();
+		if (/^gh[pousr]_/.test(value) || (value.length >= 30 && !/\s/.test(value))) {
+			ghTokenCache.token = value;
+			return value;
+		}
+	}
 	try {
 		const { execFile } = await import('node:child_process');
 		const { promisify } = await import('node:util');
@@ -494,6 +503,22 @@ async function ghToken() {
 		if (/^gh[pousr]_/.test(token) || (token.length >= 30 && !/\s/.test(token))) ghTokenCache.token = token;
 	} catch {}
 	return ghTokenCache.token;
+}
+
+/**
+ * 请求 GitHub API，未认证只有 60 次/小时（很容易撞满），
+ * 带 token 是 5000 次/小时。所以：先按现有 header 请求，撞到 403 限流时
+ * 再取 token 带认证重试一次。
+ */
+async function githubApiFetch(api, headers, signal) {
+	const res = await fetch(api, { signal, headers });
+	if (res.status !== 403) return res;
+	const body = await res.clone().text().catch(() => '');
+	if (!/rate limit/i.test(body) && !/rate_limit_exceeded/i.test(body)) return res;
+	const token = await ghToken();
+	if (!token || headers.authorization) return res;
+	// 带认证重试。
+	return fetch(api, { signal, headers: { ...headers, authorization: `Bearer ${token}` } });
 }
 
 /**
@@ -520,7 +545,7 @@ async function fetchIssueTree(signal, source) {
 	if (token) headers.authorization = `Bearer ${token}`;
 	if (saved && saved.etag) headers['if-none-match'] = saved.etag;
 	for (let attempt = 0; ; attempt++) {
-		const res = await fetch(api, { signal, headers });
+		const res = await githubApiFetch(api, headers, signal);
 		if (res.status === 304 && saved) return saved.data;
 		if (res.ok) {
 			const data = await res.json();
@@ -529,7 +554,7 @@ async function fetchIssueTree(signal, source) {
 			mergeState('trees', trees);
 			return data;
 		}
-		if (res.status === 403) throw new Error(rateLimitMessage(token));
+		if (res.status === 403) throw new Error(rateLimitMessage(headers.authorization));
 		if (GH_RETRY_STATUS.has(res.status) && attempt < 2) {
 			await new Promise((resolve, reject) => {
 				const timer = setTimeout(resolve, 1200 * (attempt + 1));
@@ -780,15 +805,27 @@ async function loadCogrevData() {
 	const task = (async () => {
 		try {
 			await fs.mkdir(cacheDir, { recursive: true });
+			// episodes.json 是 JSON 元数据（不是二进制大文件），用 api.github.com 取更稳
+			// ——它解析到亚洲节点，而 raw.githubusercontent 在国内常被重置。
+			const apiUrl = `https://api.github.com/repos/${COGREV_REPO.owner}/${COGREV_REPO.repo}/contents/${COGREV_REPO.dataPath}/episodes.json?ref=${COGREV_REPO.branch}`;
+			const rawUrl = `https://raw.githubusercontent.com/${COGREV_REPO.owner}/${COGREV_REPO.repo}/${COGREV_REPO.branch}/${COGREV_REPO.dataPath}/episodes.json`;
 			const [episodesRes, sitemapRes] = await Promise.all([
-				rawGithubFetch(`https://raw.githubusercontent.com/${COGREV_REPO.owner}/${COGREV_REPO.repo}/${COGREV_REPO.branch}/${COGREV_REPO.dataPath}/episodes.json`, {
-					headers: { 'user-agent': 'dsh-journal-reader-plugin' }
-				}),
+				fetch(apiUrl, {
+					headers: { accept: 'application/vnd.github.raw', 'user-agent': 'dsh-journal-reader-plugin' },
+					signal: AbortSignal.timeout(25000)
+				}).catch(() => null),
 				// sitemap 只是锦上添花（编号校验 + 站内链接），失败不阻塞。
 				fetch(`${COGREV_SITE}/sitemap.xml`, { headers: { 'user-agent': 'dsh-journal-reader-plugin' }, signal: AbortSignal.timeout(15000) }).catch(() => null)
 			]);
-			if (!episodesRes.ok) throw new Error(`cogrev episodes.json HTTP ${episodesRes.status}`);
-			const data = await episodesRes.json();
+			let episodesText = null;
+			if (episodesRes && episodesRes.ok) episodesText = await episodesRes.text();
+			if (!episodesText) {
+				// api 不行就换 raw（含镜像链）。
+				const res = await rawGithubFetch(rawUrl, { headers: { 'user-agent': 'dsh-journal-reader-plugin' } });
+				if (!res.ok) throw new Error(`cogrev episodes.json HTTP ${res.status}`);
+				episodesText = await res.text();
+			}
+			const data = JSON.parse(episodesText);
 			const pages = [];
 			if (sitemapRes && sitemapRes.ok) {
 				const xml = await sitemapRes.text();
@@ -963,15 +1000,23 @@ async function loadCogrevChapter(num) {
 		}
 	} catch {}
 	const padded = String(num).padStart(3, '0');
-	const res = await rawGithubFetch(`https://raw.githubusercontent.com/${COGREV_REPO.owner}/${COGREV_REPO.repo}/${COGREV_REPO.branch}/${COGREV_REPO.dataPath}/zh/${padded}.html`, {
-		headers: { 'user-agent': 'dsh-journal-reader-plugin' }
-	});
-	if (res.status === 404) {
+	// 精读片段是十几 KB 的 HTML，走 api.github.com 比常被重置的 raw 稳。
+	const apiUrl = `https://api.github.com/repos/${COGREV_REPO.owner}/${COGREV_REPO.repo}/contents/${COGREV_REPO.dataPath}/zh/${padded}.html?ref=${COGREV_REPO.branch}`;
+	const res = await fetch(apiUrl, {
+		headers: { accept: 'application/vnd.github.raw', 'user-agent': 'dsh-journal-reader-plugin' },
+		signal: AbortSignal.timeout(25000)
+	}).catch(() => null);
+	const finalRes = res && res.ok
+		? res
+		: await rawGithubFetch(`https://raw.githubusercontent.com/${COGREV_REPO.owner}/${COGREV_REPO.repo}/${COGREV_REPO.branch}/${COGREV_REPO.dataPath}/zh/${padded}.html`, {
+			headers: { 'user-agent': 'dsh-journal-reader-plugin' }
+		});
+	if (finalRes.status === 404) {
 		cogrevChapterCache.set(num, { at: Date.now(), pending: true });
 		throw cogrevNotPublished('zh', num);
 	}
-	if (!res.ok) throw Object.assign(new Error(`cogrev chapter download failed: HTTP ${res.status}`), { status: 502 });
-	const html = await res.text();
+	if (!finalRes.ok) throw Object.assign(new Error(`cogrev chapter download failed: HTTP ${finalRes.status}`), { status: 502 });
+	const html = await finalRes.text();
 	if (!html.trim()) {
 		cogrevChapterCache.set(num, { at: Date.now(), pending: true });
 		throw cogrevNotPublished('zh', num);
@@ -1112,6 +1157,47 @@ async function handleAudio(ctx, url, req, res) {
 	}
 }
 
+/** 从持久化的 tree 缓存里取某个源的刊物列表（网络失败时的兜底）。 */
+function magazinesFromCachedTree(source) {
+	const entry = (readState().trees || {})[source.id];
+	if (!entry || !entry.data) return [];
+	try { return issuesFromTree(entry.data, source); } catch { return []; }
+}
+
+/**
+ * cogrev 的磁盘缓存兜底（同步读，不需要网络）。
+ * 网络失败时至少让「认知革命·播客精读」这一本继续出现在期刊架上。
+ */
+function cogrevMagazineFromDisk() {
+	try {
+		const raw = fsSync.readFileSync(cogrevCacheFile(), 'utf8');
+		const saved = JSON.parse(raw);
+		if (!saved || !saved.data) return null;
+		const mag = MAGAZINES.find((m) => m.key === COGREV_MAG_KEY);
+		if (!mag) return null;
+		const issues = cogrevNumbering(saved.data, saved.pages || []);
+		return {
+			...mag,
+			issues,
+			latest: issues[0] ?? null,
+			repo: { owner: COGREV_REPO.owner, repo: COGREV_REPO.repo, branch: COGREV_REPO.branch },
+			site: COGREV_SITE
+		};
+	} catch {
+		return null;
+	}
+}
+
+/** 给「取不到数据」的刊物生成一句可读的说明（界面上显示在刊物行下方）。 */
+function staleNote(reason) {
+	const message = String((reason && reason.message) || reason || '');
+	if (/rate limit/i.test(message)) {
+		return 'GitHub 接口限流，稍后点「刷新」重试（登录 GitHub CLI 可把额度提到 5000 次/小时）';
+	}
+	if (/HTTP 40[13]|HTTP 5\d\d/.test(message)) return `暂时取不到数据：${message.slice(0, 60)}`;
+	return `暂时取不到数据：${message.slice(0, 60) || '网络问题'}`;
+}
+
 async function handleIssues(ctx, url, res) {
 	const force = url.searchParams.get('refresh') === '1';
 	if (force) {
@@ -1120,16 +1206,65 @@ async function handleIssues(ctx, url, res) {
 	}
 	try {
 		// 每个源一次请求；某个源挂了不影响其它源。
-		const results = await Promise.allSettled([
+		// 失败的源仍然要出现在列表里（带错误说明），否则刊物会「凭空消失」，
+		// 用户只看到少了几本却不知道为什么。
+		const settled = await Promise.allSettled([
 			...SOURCES.map(async (source) => issuesFromTree(await fetchIssueTree(undefined, source), source)),
 			cogrevMagazine()
 		]);
-		const magazines = results.flatMap((result) => (result.status === 'fulfilled' ? result.value : []));
+		const magazines = [];
+		let failed = 0;
+		settled.forEach((result, index) => {
+			if (result.status === 'fulfilled') {
+				// 每个源返回的是「刊物数组」；播客源返回的是单个刊物对象。
+				magazines.push(...(Array.isArray(result.value) ? result.value : [result.value]));
+				return;
+			}
+			failed += 1;
+			// 播客源（cogrev）没有 GitHub tree，改用它自己的磁盘缓存兜底。
+			if (index === SOURCES.length) {
+				const cached = cogrevMagazineFromDisk();
+				if (cached) {
+					magazines.push({ ...cached, error: staleNote(result.reason) });
+				} else {
+					const mag = MAGAZINES.find((m) => m.key === COGREV_MAG_KEY);
+					if (mag) {
+						magazines.push({
+							...mag,
+							issues: [],
+							latest: null,
+							repo: { owner: COGREV_REPO.owner, repo: COGREV_REPO.repo, branch: COGREV_REPO.branch },
+							error: staleNote(result.reason)
+						});
+					}
+				}
+				return;
+			}
+			// 拿缓存的 tree 兜底；有缓存就显示旧数据并标注「可能不是最新」。
+			const source = index < SOURCES.length ? SOURCES[index] : null;
+			const fallback = source ? magazinesFromCachedTree(source) : [];
+			if (fallback.length) {
+				magazines.push(...fallback.map((mag) => ({ ...mag, error: mag.error || staleNote(result.reason) })));
+				return;
+			}
+			// 连缓存都没有：按源补出占位条目，让用户看到「这本没取到」而不是消失。
+			const mag = source ? MAGAZINES.find((m) => m.source === source.id) : null;
+			if (mag) {
+				magazines.push({
+					...mag,
+					issues: [],
+					latest: null,
+					repo: { owner: source.owner, repo: source.repo, branch: source.branch },
+					error: staleNote(result.reason)
+				});
+			}
+		});
 		const llm = ctx.get('llm');
 		sendJson(res, 200, {
 			magazines: magazines.map(summarizeMagazine),
 			explainReady: Boolean(llm && typeof llm.stream === 'function'),
-			repoHtml: `https://github.com/${SOURCES[0].owner}/${SOURCES[0].repo}`
+			repoHtml: `https://github.com/${SOURCES[0].owner}/${SOURCES[0].repo}`,
+			...(failed ? { partial: failed } : {})
 		});
 	} catch (error) {
 		// Serve the persisted tree when quota/network fails, rather than an error page.
