@@ -258,6 +258,8 @@ const COGREV_REPO = { owner: 'joeseesun', repo: 'cogrev-cn', branch: 'main', dat
 const COGREV_SITE = 'https://cogrev.qiaomu.ai';
 const COGREV_TTL_MS = 30 * 60 * 1000;
 const COGREV_CH_TTL_MS = 60 * 60 * 1000;
+// 上游尚未发布的章节：内存里只短暂记住，不落盘——发布后刷新即可看到。
+const COGREV_PENDING_TTL_MS = 60 * 1000;
 const cogrevCache = { at: 0, data: null, inflight: null };
 const cogrevChapterCache = new Map();
 
@@ -454,8 +456,8 @@ function sendJson(res, status, value) {
 	res.setHeader('cache-control', 'no-store');
 	res.end(body);
 }
-function fail(res, message, status = 500) {
-	sendJson(res, status, { error: String(message) });
+function fail(res, message, status = 500, extra) {
+	sendJson(res, status, { error: String(message), ...(extra || {}) });
 }
 
 const GH_RETRY_STATUS = new Set([502, 503, 504]);
@@ -669,6 +671,52 @@ function rawUrl(source, ...segments) {
 	return `https://raw.githubusercontent.com/${source.owner}/${source.repo}/${source.branch}/${segments.map(encodeURIComponent).join('/')}`;
 }
 
+// —— raw 内容下载的多通道回退 ——
+//
+// raw.githubusercontent.com 在国内网络经常被直接重置（ECONNRESET / fetch failed），
+// 而期刊的 epub、播客的精读 HTML 都要从这里下载。api.github.com（期刊树/目录）
+// 通常可达，死的是 raw。这里按顺序试四条通道，网络错误才换下一条：
+//   1. 原站
+//   2. gcore.jsdelivr.net（jsDelivr 的 Gcore 国内节点，@分支 格式）
+//   3. gh-proxy.com 前缀代理
+//   4. ghproxy.net 前缀代理
+// 404 不换通道：镜像间内容一致，404 说明文件真的不存在。
+const RAW_GH_RE = /^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)\/(.+)$/;
+// 单通道预算要装得下整本 epub（5~20MB）经代理慢速下载；网络被重置的失败
+// 是瞬时的，这个超时只对「接受连接但传不动」的病态镜像生效。
+const RAW_MIRROR_TIMEOUT_MS = 60000;
+
+async function rawGithubFetch(url, options = {}) {
+	if (!RAW_GH_RE.test(url)) return fetch(url, options);
+	const match = RAW_GH_RE.exec(url);
+	const [, owner, repo, branch, filePath] = match;
+	const candidates = [
+		url,
+		`https://gcore.jsdelivr.net/gh/${owner}/${repo}@${branch}/${filePath}`,
+		`https://gh-proxy.com/${url}`,
+		`https://ghproxy.net/${url}`
+	];
+	let lastError = null;
+	for (const candidate of candidates) {
+		if (options.signal?.aborted) break;
+		try {
+			const res = await fetch(candidate, {
+				...options,
+				signal: options.signal || AbortSignal.timeout(RAW_MIRROR_TIMEOUT_MS)
+			});
+			// 4xx 是文件/权限层面的问题，镜像间内容一致，原样返回给调用方处理
+			// （有的调用点依赖 404 响应做「未发布」判定）；5xx 和网络错误才算
+			// 「这条通道坏了」，换下一条。
+			if (res.status < 500) return res;
+			lastError = new Error(`HTTP ${res.status}`);
+		} catch (error) {
+			if (options.signal?.aborted) break;
+			lastError = error;
+		}
+	}
+	throw lastError || new Error('all raw mirrors failed');
+}
+
 /**
  * 把客户端传来的逻辑期号路径解析成「去哪个仓库取、仓库里的路径是什么」。
  *
@@ -723,9 +771,8 @@ async function loadCogrevData() {
 		try {
 			await fs.mkdir(cacheDir, { recursive: true });
 			const [episodesRes, sitemapRes] = await Promise.all([
-				fetch(`https://raw.githubusercontent.com/${COGREV_REPO.owner}/${COGREV_REPO.repo}/${COGREV_REPO.branch}/${COGREV_REPO.dataPath}/episodes.json`, {
-					headers: { 'user-agent': 'dsh-journal-reader-plugin' },
-					signal: AbortSignal.timeout(30000)
+				rawGithubFetch(`https://raw.githubusercontent.com/${COGREV_REPO.owner}/${COGREV_REPO.repo}/${COGREV_REPO.branch}/${COGREV_REPO.dataPath}/episodes.json`, {
+					headers: { 'user-agent': 'dsh-journal-reader-plugin' }
 				}),
 				// sitemap 只是锦上添花（编号校验 + 站内链接），失败不阻塞。
 				fetch(`${COGREV_SITE}/sitemap.xml`, { headers: { 'user-agent': 'dsh-journal-reader-plugin' }, signal: AbortSignal.timeout(15000) }).catch(() => null)
@@ -764,6 +811,21 @@ async function loadCogrevData() {
 
 function cogrevNorm(s) {
 	return String(s).toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+/**
+ * 上游站点还没收录某一期的某个章节。
+ *
+ * 认知革命站点先发布新单集元数据（标题、音频、简介），中文精读要等 AI
+ * 改写完成后才出现在仓库里，英文文稿要等转录完成后才出现在单集页上。
+ * 这不是插件或网络的错误，用独立的 code 告诉客户端，便于自动落到可读章节。
+ */
+function cogrevNotPublished(resource, num) {
+	const labels = { zh: 'Chinese deep read', transcript: 'English transcript' };
+	return Object.assign(
+		new Error(`cogrev upstream has not published the ${labels[resource] || resource} for episode ${num} yet`),
+		{ status: 404, code: 'COGREV_NOT_PUBLISHED', resource, episode: num }
+	);
 }
 
 /**
@@ -874,7 +936,13 @@ async function cogrevIssueMeta(issuePath) {
 /** 拉取某一期的中文精读 HTML 片段（内存 + 磁盘双层缓存）。 */
 async function loadCogrevChapter(num) {
 	const hit = cogrevChapterCache.get(num);
-	if (hit && Date.now() - hit.at < COGREV_CH_TTL_MS) return hit.html;
+	if (hit) {
+		const ttl = hit.pending ? COGREV_PENDING_TTL_MS : COGREV_CH_TTL_MS;
+		if (Date.now() - hit.at < ttl) {
+			if (hit.pending) throw cogrevNotPublished('zh', num);
+			return hit.html;
+		}
+	}
 	const target = path.join(cacheDir, `cogrev-zh-${num}.html`);
 	try {
 		const stat = await fs.stat(target);
@@ -885,12 +953,19 @@ async function loadCogrevChapter(num) {
 		}
 	} catch {}
 	const padded = String(num).padStart(3, '0');
-	const res = await fetch(`https://raw.githubusercontent.com/${COGREV_REPO.owner}/${COGREV_REPO.repo}/${COGREV_REPO.branch}/${COGREV_REPO.dataPath}/zh/${padded}.html`, {
-		headers: { 'user-agent': 'dsh-journal-reader-plugin' },
-		signal: AbortSignal.timeout(30000)
+	const res = await rawGithubFetch(`https://raw.githubusercontent.com/${COGREV_REPO.owner}/${COGREV_REPO.repo}/${COGREV_REPO.branch}/${COGREV_REPO.dataPath}/zh/${padded}.html`, {
+		headers: { 'user-agent': 'dsh-journal-reader-plugin' }
 	});
-	if (!res.ok) throw new Error(`cogrev chapter download failed: HTTP ${res.status}`);
+	if (res.status === 404) {
+		cogrevChapterCache.set(num, { at: Date.now(), pending: true });
+		throw cogrevNotPublished('zh', num);
+	}
+	if (!res.ok) throw Object.assign(new Error(`cogrev chapter download failed: HTTP ${res.status}`), { status: 502 });
 	const html = await res.text();
+	if (!html.trim()) {
+		cogrevChapterCache.set(num, { at: Date.now(), pending: true });
+		throw cogrevNotPublished('zh', num);
+	}
 	await fs.writeFile(target, html).catch(() => {});
 	cogrevChapterCache.set(num, { at: Date.now(), html });
 	return html;
@@ -917,13 +992,27 @@ function cogrevDescHtml(description) {
 async function cogrevTranscriptHtml(num, pageUrl) {
 	const cacheKey = `tr${num}`;
 	const hit = cogrevChapterCache.get(cacheKey);
-	if (hit && Date.now() - hit.at < COGREV_CH_TTL_MS) return hit.html;
+	if (hit) {
+		const ttl = hit.pending ? COGREV_PENDING_TTL_MS : COGREV_CH_TTL_MS;
+		if (Date.now() - hit.at < ttl) {
+			if (hit.pending) throw cogrevNotPublished('transcript', num);
+			return hit.html;
+		}
+	}
 	const target = path.join(cacheDir, `cogrev-tr-${num}.html`);
+	const openTag = '<div class="transcript-text"';
 	let page = null;
 	try {
 		const stat = await fs.stat(target);
-		if (stat.isFile() && stat.size > 0) page = await fs.readFile(target, 'utf8');
+		if (stat.isFile() && stat.size > 0) {
+			const saved = await fs.readFile(target, 'utf8');
+			// 旧版本会把「页面能打开、但还没有文稿」的壳页也写进缓存，导致
+			// 上游后来补了文稿仍然一直报错。不含文稿容器的缓存一律重新获取。
+			if (saved.includes(openTag)) page = saved;
+		}
 	} catch {}
+	let fetchedRaw = null;
+	const markPending = () => { cogrevChapterCache.set(cacheKey, { at: Date.now(), pending: true }); };
 	if (!page) {
 		if (!pageUrl || !/^https:\/\/cogrev\.qiaomu\.ai\/ep\//i.test(pageUrl)) {
 			throw Object.assign(new Error('this episode has no cogrev page link for the transcript'), { status: 404 });
@@ -932,17 +1021,28 @@ async function cogrevTranscriptHtml(num, pageUrl) {
 			headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) dsh-journal-reader-plugin' },
 			signal: AbortSignal.timeout(30000)
 		});
-		if (!res.ok) throw new Error(`cogrev episode page HTTP ${res.status}`);
+		if (res.status === 404) { markPending(); throw cogrevNotPublished('transcript', num); }
+		if (!res.ok) throw Object.assign(new Error(`cogrev episode page HTTP ${res.status}`), { status: 502 });
 		page = await res.text();
-		await fs.writeFile(target, page).catch(() => {});
+		fetchedRaw = page;
 	}
-	const openTag = '<div class="transcript-text"';
 	const start = page.indexOf(openTag);
-	if (start < 0) throw Object.assign(new Error('transcript container not found on the episode page'), { status: 502 });
+	if (start < 0) {
+		// 新单集在文稿生成前只有「节目简介」一个 tab。确认是上游还没发布，
+		// 而不是页面结构变了：还留着 tr tab 却找不到容器才按解析失败处理。
+		if (!/data-tab="tr"|id="panel-tr"|data-panel="tr"/.test(page)) {
+			markPending();
+			throw cogrevNotPublished('transcript', num);
+		}
+		throw Object.assign(new Error('transcript container not found on the episode page'), { status: 502 });
+	}
 	// 开标签可能带 lang 等属性，先跳到它的「>」再数 div 层级。
 	const openEnd = page.indexOf('>', start);
 	if (openEnd < 0) throw Object.assign(new Error('transcript container not closed'), { status: 502 });
-	let depth = 0;
+	// 开标签本身已占一层：从 1 开始数，遇到配对的 </div> 回到 0 即结束。
+	// （从 0 开始会多吞两个闭合标签和下一个 tab 的开头，最后一段末尾露出
+	//  `</div></div><div class="tab-panel" …>` 这串源码。）
+	let depth = 1;
 	let end = -1;
 	const tagRe = /<\/?div\b[^>]*>/g;
 	tagRe.lastIndex = openEnd + 1;
@@ -958,6 +1058,9 @@ async function cogrevTranscriptHtml(num, pageUrl) {
 		.map((para) => decodeEntities(para.replace(/\s*\n\s*/g, ' ').trim()))
 		.filter((para) => para.length > 1)
 		.map((para) => `<p>${para.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`);
+	if (!paras.length) { markPending(); throw cogrevNotPublished('transcript', num); }
+	// 只有确实解析出文稿才落盘：不把尚未生成完成的壳页固化成永久缓存。
+	if (fetchedRaw !== null) await fs.writeFile(target, fetchedRaw).catch(() => {});
 	const html = [
 		'<p><em>文稿来源：Megaphone 音频 + 豆包语音识别，机器转写可能有识别错误；对照中文由 AI 翻译。</em></p>',
 		...paras
@@ -1236,7 +1339,7 @@ async function handleChapter(ctx, url, res) {
 			}
 			sendJson(res, 200, { index, title: chapter.title, html });
 		} catch (error) {
-			fail(res, error.message || error, error.status || 404);
+			fail(res, error.message || error, error.status || 502, error.code ? { code: error.code, resource: error.resource, episode: error.episode } : undefined);
 		}
 		return;
 	}
@@ -1264,7 +1367,7 @@ async function loadEpub(issuePath, fileName, source) {
 		const stat = await fs.stat(target);
 		if (stat.isFile() && stat.size > 0) return await fs.readFile(target);
 	} catch {}
-	const res = await fetch(rawUrl(source || SOURCES[0], issuePath, fileName), {
+	const res = await rawGithubFetch(rawUrl(source || SOURCES[0], issuePath, fileName), {
 		headers: { 'user-agent': 'dsh-journal-reader-plugin' }
 	});
 	if (!res.ok) throw new Error(`epub download failed: HTTP ${res.status}`);
@@ -1281,7 +1384,7 @@ async function loadPdf(issuePath, fileName, source) {
 		const stat = await fs.stat(target);
 		if (stat.isFile() && stat.size > 0) return await fs.readFile(target);
 	} catch {}
-	const res = await fetch(rawUrl(source || SOURCES[0], issuePath, fileName), {
+	const res = await rawGithubFetch(rawUrl(source || SOURCES[0], issuePath, fileName), {
 		headers: { 'user-agent': 'dsh-journal-reader-plugin' }
 	});
 	if (!res.ok) throw new Error(`pdf download failed: HTTP ${res.status}`);
@@ -2165,7 +2268,7 @@ async function handle(ctx, req, res) {
 export const inject = ['webServer'];
 
 // 导出 cogrev 数据管线函数，供本地集成测试使用；Host 只读 apply/inject/Config。
-export { loadCogrevData, cogrevNumbering, cogrevMagazine, cogrevIssueMeta, loadCogrevChapter, cogrevTranscriptHtml, cogrevDescHtml, googleTranslate };
+export { loadCogrevData, cogrevNumbering, cogrevMagazine, cogrevIssueMeta, loadCogrevChapter, cogrevTranscriptHtml, cogrevDescHtml, googleTranslate, rawGithubFetch };
 
 export function apply(ctx, config) {
 	LIBRARY_DIR = config && config.libraryDir && String(config.libraryDir).trim()
